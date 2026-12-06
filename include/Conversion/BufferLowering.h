@@ -10,27 +10,148 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <cassert>
+#include <functional>
+#include <memory>
+#include <numeric>
 #include <string>
+#include <utility>
+#include <variant>
 
 namespace stream {
 
-enum struct BufferType { SEQ, COMB, REG };
+using StorageOp = std::variant<circt::calyx::SeqMemoryOp,
+                               circt::calyx::MemoryOp,
+                               circt::calyx::RegisterOp>;
 
-/// The Calyx resources created for one `stream.buffer.alloc`.
-struct BufferInfo {
-  mlir::Value value;
-  BufferType type = BufferType::SEQ;
-  unsigned elemWidth = 32;
+/// Symbolic affine offset: constant + sum_i (terms[i].first * terms[i].second).
+struct AffineOffset {
+  int64_t constant = 0;
+  llvm::SmallVector<std::pair<mlir::Value, int64_t>> terms;
+
+  void addConst(int64_t c) { constant += c; }
+
+  void addTerm(mlir::Value v, int64_t coeff) {
+    if (coeff == 0)
+      return;
+    if (auto cst = v.getDefiningOp<circt::hw::ConstantOp>()) {
+      constant += cst.getValue().getSExtValue() * coeff;
+      return;
+    }
+    terms.push_back({v, coeff});
+  }
+
+  [[nodiscard]] bool isZero() const {
+    return constant == 0 && terms.empty();
+  }
+};
+
+/// One flat 1D physical hardware storage cell (seq_mem, comb_mem, or register).
+struct PhysicalBuffer {
+  uint32_t elemWidth = 32;
+  int64_t bufferSize = 1;
+  int64_t addrWidth = 1;
+  StorageOp storage;
+
+  [[nodiscard]] bool isSeq() const {
+    return std::holds_alternative<circt::calyx::SeqMemoryOp>(storage);
+  }
+  [[nodiscard]] bool isComb() const {
+    return std::holds_alternative<circt::calyx::MemoryOp>(storage);
+  }
+  [[nodiscard]] bool isReg() const {
+    return std::holds_alternative<circt::calyx::RegisterOp>(storage);
+  }
+
+  [[nodiscard]] circt::calyx::SeqMemoryOp seq() const {
+    return std::get<circt::calyx::SeqMemoryOp>(storage);
+  }
+  [[nodiscard]] circt::calyx::MemoryOp comb() const {
+    return std::get<circt::calyx::MemoryOp>(storage);
+  }
+  [[nodiscard]] circt::calyx::RegisterOp reg() const {
+    return std::get<circt::calyx::RegisterOp>(storage);
+  }
+
+  [[nodiscard]] mlir::Value addrPort() const {
+    assert(!isReg() && "register buffers have no address port");
+    return isSeq() ? seq().addrPort(0) : comb().addrPort(0);
+  }
+  [[nodiscard]] mlir::Value writeData() const {
+    assert(!isReg() && "use reg() directly for register writes");
+    return isSeq() ? seq().writeData() : comb().writeData();
+  }
+  [[nodiscard]] mlir::Value writeEn() const {
+    assert(!isReg() && "use reg() directly for register writes");
+    return isSeq() ? seq().writeEn() : comb().writeEn();
+  }
+  [[nodiscard]] mlir::Value readData() const {
+    assert(!isReg() && "use reg() directly for register reads");
+    return isSeq() ? seq().readData() : comb().readData();
+  }
+  [[nodiscard]] mlir::Value done() const {
+    assert(!isReg() && "use reg() directly for register done");
+    return isSeq() ? seq().done() : comb().done();
+  }
+};
+
+/// Logical N-D handle mapped to an SSA buffer value (`buffer.alloc` or
+/// `buffer.view`). References one or more flat 1D `PhysicalBuffer` banks.
+struct BufferRef {
+  /// Physical 1D storage cells (1 when unbanked, numBanks when banked).
+  llvm::SmallVector<std::shared_ptr<PhysicalBuffer>> banks;
+  bool isView = false;
+
+  /// Logical N-D shape and 1D in-bank strides (length == logical rank).
+  /// When banked, `strides[bankDim] == 0`.
   llvm::SmallVector<int64_t> sizes;
-  llvm::SmallVector<int64_t> addrSizes;
+  llvm::SmallVector<int64_t> strides;
 
-  circt::calyx::SeqMemoryOp seqMem;  // BufferType::SEQ, single bank
-  circt::calyx::MemoryOp combMem;    // BufferType::COMB
-  circt::calyx::RegisterOp reg;      // BufferType::REG (one element)
-  int64_t bankDim = -1;              // -1: unbanked
-  llvm::SmallVector<circt::calyx::SeqMemoryOp> seqBanks;
-  /// Base offsets when this BufferInfo aliases a view of its parent.
-  llvm::SmallVector<mlir::Value> viewOffsets;
+  /// Banking layout metadata (`bankDim == -1` means unbanked).
+  int64_t bankDim = -1;
+  int64_t bankExtent = 1;
+  int64_t bankSlotStride = 0;
+
+  /// Symbolic 1D base offset inside a bank, and base coordinate along bankDim.
+  AffineOffset inBankBase;
+  AffineOffset bankBase;
+
+  [[nodiscard]] bool isBanked() const { return bankDim >= 0; }
+  [[nodiscard]] int64_t numBanks() const {
+    return static_cast<int64_t>(banks.size());
+  }
+  [[nodiscard]] PhysicalBuffer &primary() const {
+    assert(!banks.empty() && "BufferRef has no backing PhysicalBuffer");
+    return *banks.front();
+  }
+  [[nodiscard]] int64_t logicalElems() const {
+    return std::accumulate(sizes.begin(), sizes.end(), int64_t{1},
+                           std::multiplies<>());
+  }
+  [[nodiscard]] bool isContiguous() const {
+    if (isBanked())
+      return false;
+    int64_t expected = 1;
+    for (int d = static_cast<int>(sizes.size()) - 1; d >= 0; --d) {
+      if (strides[d] != expected)
+        return false;
+      expected *= sizes[d];
+    }
+    return true;
+  }
+
+  void assertInvariants() const {
+    assert(!banks.empty() && "BufferRef must reference at least one bank");
+    assert(sizes.size() == strides.size());
+    if (isBanked()) {
+      assert(bankDim < static_cast<int64_t>(sizes.size()));
+      assert(strides[bankDim] == 0 &&
+             "banked dim must not contribute to linear in-bank strides");
+    } else {
+      assert(banks.size() == 1);
+      assert(bankBase.isZero());
+    }
+  }
 };
 
 /// The Calyx memory created for a function memref argument.
@@ -48,7 +169,7 @@ struct LoweringContext {
 
   CalyxBuilder &cb;
   llvm::SmallVector<mlir::Block *> control;
-  llvm::DenseMap<mlir::Value, BufferInfo> buffers;
+  llvm::DenseMap<mlir::Value, BufferRef> buffers;
   llvm::DenseMap<mlir::Value, MemRefInfo> memrefs;
   /// Stream SSA values mapped to Calyx values.
   llvm::DenseMap<mlir::Value, mlir::Value> valueMap;
@@ -75,47 +196,24 @@ public:
   mlir::LogicalResult LowerLoad(BufferLoad op);
   mlir::LogicalResult LowerStore(BufferStore op);
   mlir::LogicalResult LowerGemmTile(GemmTile op);
-  mlir::LogicalResult LowerStaticBankedGemmTile(GemmTile op, BufferInfo &a,
-                                                BufferInfo &b, BufferInfo &c,
+  mlir::LogicalResult LowerStaticBankedGemmTile(GemmTile op, BufferRef &a,
+                                                BufferRef &b, BufferRef &c,
                                                 int64_t M, int64_t K,
                                                 int64_t N);
   mlir::LogicalResult LowerZero(BufferZero op);
 
 private:
-  mlir::LogicalResult emitWrite(BufferInfo &info,
+  mlir::LogicalResult emitWrite(BufferRef &ref,
                                 llvm::ArrayRef<mlir::Value> indices,
                                 mlir::Value value);
 
   mlir::LogicalResult
-  emitZeroLoops(BufferInfo &info, unsigned dim,
-                llvm::MutableArrayRef<circt::calyx::RegisterOp> counters);
-
-  mlir::LogicalResult
-  emitStaticCopy(BufferInfo &info, MemRefInfo &ext,
-                 llvm::ArrayRef<mlir::Value> offsets, bool isLoad);
-
-  mlir::LogicalResult
-  emitPipelinedStaticCopy(BufferInfo &info, MemRefInfo &ext,
+  emitPipelinedStaticCopy(BufferRef &ref, MemRefInfo &ext,
                           llvm::ArrayRef<mlir::Value> offsets, bool isLoad);
 
   mlir::LogicalResult
-  emitCopyLoops(BufferInfo &info, MemRefInfo &ext,
-                llvm::ArrayRef<mlir::Value> offsets, bool isLoad,
-                unsigned dim,
-                llvm::MutableArrayRef<circt::calyx::RegisterOp> counters);
-
-  mlir::LogicalResult
-  emitBankedLoad(BufferInfo &info, MemRefInfo &src,
-                 llvm::ArrayRef<mlir::Value> offsets);
-
-  mlir::LogicalResult
-  emitStaticBankedLoad(BufferInfo &info, MemRefInfo &src,
+  emitStaticBankedLoad(BufferRef &ref, MemRefInfo &src,
                        llvm::ArrayRef<mlir::Value> offsets);
-
-  mlir::LogicalResult
-  emitCopyBody(BufferInfo &info, MemRefInfo &ext,
-               llvm::ArrayRef<mlir::Value> offsets, bool isLoad,
-               llvm::MutableArrayRef<circt::calyx::RegisterOp> counters);
 
   LoweringContext &ctx;
 };

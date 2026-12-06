@@ -7,12 +7,16 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 
-#include <functional>
+#include <cstdint>
 #include <numeric>
 
 using namespace mlir;
 
 namespace stream {
+
+namespace {
+
+enum struct BufferType { SEQ, COMB, REG };
 
 static std::optional<BufferType> parseBufferType(const llvm::StringRef kind) {
   if (kind == "seq")
@@ -23,6 +27,99 @@ static std::optional<BufferType> parseBufferType(const llvm::StringRef kind) {
     return BufferType::REG;
   return std::nullopt;
 }
+
+static Value materializeI32(const LoweringContext &ctx, const Value value) {
+  if (const Value mapped = ctx.lookup(value))
+    return mapped;
+
+  if (auto cst = value.getDefiningOp<arith::ConstantOp>()) {
+    if (const auto attr = dyn_cast<IntegerAttr>(cst.getValue()))
+      return ctx.cb.i32(attr.getInt());
+  }
+  return value;
+}
+
+/// Combinational 1D address linearization for a `BufferRef`:
+///   flat_addr = inBankBase + sum_d (indices[d] * strides[d])
+///
+/// Multiplies each runtime index by its compile-time constant stride via
+/// shift-and-add (zero multipliers, zero extra cycles) and constant-folds
+/// static coordinates at compile time.
+struct LinearAddr {
+  llvm::SmallVector<std::pair<Value, Value>> wires;
+  circt::calyx::SliceLibOp slice;
+  Value finalExpr;
+
+  static LinearAddr build(LoweringContext &ctx, const BufferRef &ref,
+                          llvm::ArrayRef<Value> indices) {
+    assert(indices.size() == ref.strides.size() &&
+           "index count must match buffer rank");
+
+    LinearAddr plan;
+    Type i32 = ctx.cb.getBuilder().getI32Type();
+
+    int64_t constSum = ref.inBankBase.constant;
+    llvm::SmallVector<Value> summands;
+
+    auto addScaled = [&](Value val, int64_t stride) {
+      if (stride == 0)
+        return;
+      if (auto cst = val.getDefiningOp<circt::hw::ConstantOp>()) {
+        constSum += cst.getValue().getSExtValue() * stride;
+        return;
+      }
+
+      assert(stride > 0 && "expected non-negative buffer stride");
+      uint64_t s = static_cast<uint64_t>(stride);
+      for (unsigned bit = 0; s != 0; ++bit, s >>= 1) {
+        if ((s & 1) == 0)
+          continue;
+        if (bit == 0) {
+          summands.push_back(val);
+        } else {
+          auto sh = ctx.cb.createLsh(ctx.fresh("addr_sh"), i32);
+          plan.wires.push_back({sh.getLeft(), val});
+          plan.wires.push_back({sh.getRight(), ctx.cb.i32(bit)});
+          summands.push_back(sh.getOut());
+        }
+      }
+    };
+
+    for (auto [val, stride] : ref.inBankBase.terms)
+      addScaled(val, stride);
+
+    for (auto [idx, stride] : llvm::zip(indices, ref.strides))
+      addScaled(idx, stride);
+
+    if (constSum != 0 || summands.empty())
+      summands.push_back(ctx.cb.i32(constSum));
+
+    Value acc = summands[0];
+    for (size_t i = 1; i < summands.size(); ++i) {
+      auto add = ctx.cb.createAdd(ctx.fresh("addr_add"), i32);
+      plan.wires.push_back({add.getLeft(), acc});
+      plan.wires.push_back({add.getRight(), summands[i]});
+      acc = add.getOut();
+    }
+
+    plan.finalExpr = acc;
+    plan.slice = ctx.cb.createSlice(
+        ctx.fresh("addr"), i32,
+        ctx.cb.getBuilder().getIntegerType(ref.primary().addrWidth));
+    return plan;
+  }
+
+  /// Emits combinational wiring inside the current Calyx group to drive
+  /// `addrPort` (the 1D memory's `addr0`).
+  void emit(LoweringContext &ctx, Value addrPort) {
+    for (auto [dst, src] : wires)
+      ctx.cb.assign(dst, src);
+    ctx.cb.assign(slice.getIn(), finalExpr);
+    ctx.cb.assign(addrPort, slice.getOut());
+  }
+};
+
+} // namespace
 
 std::string LoweringContext::fresh(const llvm::StringRef base) {
   return (base + "_" + std::to_string(counter++)).str();
@@ -43,73 +140,160 @@ LogicalResult BufferLowering::LowerAlloc(BufferAlloc op) {
   auto memref = dyn_cast<MemRefType>(op.getBuffer().getType());
   if (!memref)
     return op.emitError("expected a memref result");
-  if (memref.getRank() == 0 || memref.getRank() > 2)
-    return op.emitError("only rank-1/2 buffers are supported");
+
   if (!memref.hasStaticShape())
     return op.emitError("buffers must have static shapes");
+
+  if (memref.getRank() == 0)
+    return op.emitError("scalar buffers are not supported");
 
   const auto type = parseBufferType(op.getKind());
   if (!type)
     return op.emitError("unknown buffer kind: ") << op.getKind();
 
-  BufferInfo info;
-  info.value = op.getBuffer();
-  info.type = *type;
-  info.elemWidth = memref.getElementTypeBitWidth();
-
-  if (info.elemWidth != 32)
+  const unsigned elemWidth = memref.getElementTypeBitWidth();
+  if (elemWidth != 32)
     return op.emitError("only i32 buffers are supported");
 
-  for (const int64_t dim : memref.getShape()) {
-    info.sizes.push_back(dim);
-    info.addrSizes.push_back(
-        std::max<int64_t>(1, llvm::Log2_64_Ceil(dim)));
+  const llvm::ArrayRef<int64_t> shape = memref.getShape();
+  for (const int64_t dim : shape) {
+    if (dim <= 0)
+      return op.emitError("buffer dimensions must be positive");
+  }
+
+  BufferRef ref;
+  ref.sizes.assign(shape.begin(), shape.end());
+
+  const int64_t bankDim = static_cast<int64_t>(op.getBankDim());
+  llvm::SmallVector<int64_t> bankShape(shape.begin(), shape.end());
+  int64_t numBanks = 1;
+
+  if (bankDim >= 0) {
+    if (*type != BufferType::SEQ)
+      return op.emitError("banked buffers currently require kind=\"seq\"");
+
+    if (bankDim >= memref.getRank())
+      return op.emitError("bank_dim out of range for buffer rank");
+
+    numBanks = static_cast<int64_t>(op.getBanks());
+    if (numBanks != shape[bankDim])
+      return op.emitError("banks must equal the banked dimension size");
+
+    ref.bankDim = bankDim;
+    ref.bankExtent = shape[bankDim];
+    const int64_t slotsPerBank = (ref.bankExtent + numBanks - 1) / numBanks;
+    bankShape[bankDim] = slotsPerBank;
+  }
+
+  // Compute compact row-major 1D strides over each bank's logical shape.
+  llvm::SmallVector<int64_t> bankStrides(shape.size(), 1);
+  int64_t bankSize = 1;
+  for (int d = static_cast<int>(shape.size()) - 1; d >= 0; --d) {
+    bankStrides[d] = bankSize;
+    bankSize *= bankShape[d];
+  }
+  const int64_t addrWidth = std::max<int64_t>(1, llvm::Log2_64_Ceil(bankSize));
+
+  ref.strides = bankStrides;
+  if (ref.isBanked()) {
+    ref.bankSlotStride = (bankShape[bankDim] > 1) ? bankStrides[bankDim] : 0;
+    ref.strides[bankDim] = 0;
   }
 
   const std::string name = ctx.fresh("buf");
 
-  if ( const auto bankDim = static_cast<int64_t>(op.getBankDim()); bankDim >= 0) {
-    if (info.type != BufferType::SEQ)
-      return op.emitError("banked buffers currently require kind=\"seq\"");
-
-    if (memref.getRank() != 2 || bankDim > 1)
-      return op.emitError("banking supports rank-2 buffers with bank_dim 0/1");
-
-    if (static_cast<int64_t>(op.getBanks()) != info.sizes[bankDim])
-      return op.emitError("banks must equal the banked dimension size");
-
-    llvm::SmallVector<int64_t> bankSizes{info.sizes[1 - bankDim]};
-    llvm::SmallVector<int64_t> bankAddrSizes{info.addrSizes[1 - bankDim]};
-    for (int64_t b = 0; b < info.sizes[bankDim]; ++b)
-      info.seqBanks.push_back(ctx.cb.createSeqMem(
-          name + "_b" + std::to_string(b), info.elemWidth, bankSizes,
-          bankAddrSizes));
-    info.bankDim = bankDim;
-
-    ctx.buffers[op.getBuffer()] = info;
+  if (ref.isBanked()) {
+    for (int64_t b = 0; b < numBanks; ++b) {
+      auto phys = std::make_shared<PhysicalBuffer>();
+      phys->elemWidth = elemWidth;
+      phys->bufferSize = bankSize;
+      phys->addrWidth = addrWidth;
+      phys->storage = ctx.cb.createSeqMem(
+          name + "_b" + std::to_string(b), elemWidth, {bankSize}, {addrWidth});
+      ref.banks.push_back(std::move(phys));
+    }
+    ref.assertInvariants();
+    ctx.buffers[op.getBuffer()] = std::move(ref);
     return success();
   }
 
-  switch (info.type) {
+  auto phys = std::make_shared<PhysicalBuffer>();
+  phys->elemWidth = elemWidth;
+  phys->bufferSize = bankSize;
+  phys->addrWidth = addrWidth;
+
+  switch (*type) {
   case BufferType::SEQ:
-    info.seqMem = ctx.cb.createSeqMem(name, info.elemWidth, info.sizes,
-                                      info.addrSizes);
+    phys->storage =
+        ctx.cb.createSeqMem(name, elemWidth, {bankSize}, {addrWidth});
     break;
   case BufferType::COMB:
-    info.combMem = ctx.cb.createCombMem(name, info.elemWidth, info.sizes,
-                                        info.addrSizes);
+    phys->storage =
+        ctx.cb.createCombMem(name, elemWidth, {bankSize}, {addrWidth});
     break;
-  case BufferType::REG: {
-    const int64_t elements = std::accumulate(info.sizes.begin(), info.sizes.end(),
-                                       int64_t{1}, std::multiplies<>());
-    if (elements != 1)
+  case BufferType::REG:
+    if (bankSize != 1)
       return op.emitError("reg buffers currently support exactly one element");
-    info.reg = ctx.cb.createRegister(name, info.elemWidth);
+    phys->storage = ctx.cb.createRegister(name, elemWidth);
     break;
-  }
   }
 
-  ctx.buffers[op.getBuffer()] = info;
+  ref.banks.push_back(std::move(phys));
+  ref.assertInvariants();
+  ctx.buffers[op.getBuffer()] = std::move(ref);
+  return success();
+}
+
+//===--------------------------------------------------------------------===//
+// View
+//===--------------------------------------------------------------------===//
+
+LogicalResult BufferLowering::LowerView(BufferView op) {
+  auto it = ctx.buffers.find(op.getSource());
+  if (it == ctx.buffers.end())
+    return op.emitError("view source must be an on-chip buffer");
+
+  const BufferRef &parent = it->second;
+  if (parent.primary().isReg())
+    return op.emitError("buffer.view does not support reg buffers");
+
+  if (parent.isBanked())
+    return op.emitError("buffer.view does not support banked sources yet");
+
+  const auto srcTy = dyn_cast<MemRefType>(op.getSource().getType());
+  const auto dstTy = dyn_cast<MemRefType>(op.getResult().getType());
+
+  if (!srcTy || !dstTy || srcTy.getRank() != dstTy.getRank() ||
+      dstTy.getRank() == 0)
+    return op.emitError("buffer.view expects matching non-scalar memref ranks");
+
+  if (!dstTy.hasStaticShape())
+    return op.emitError("buffer.view result must have a static shape");
+
+  for (const int64_t dim : dstTy.getShape()) {
+    if (dim <= 0)
+      return op.emitError("buffer.view dimensions must be positive");
+  }
+
+  if (static_cast<int64_t>(op.getOffsets().size()) != dstTy.getRank())
+    return op.emitError("buffer.view offset count must match rank");
+
+  BufferRef child = parent;
+  child.isView = true;
+  child.sizes.assign(dstTy.getShape().begin(), dstTy.getShape().end());
+
+  for (size_t d = 0; d < op.getOffsets().size(); ++d) {
+    const Value off = materializeI32(ctx, op.getOffsets()[d]);
+    if (parent.isBanked() && static_cast<int64_t>(d) == parent.bankDim) {
+      child.bankBase.addTerm(off, 1);
+    } else {
+      child.inBankBase.addTerm(off, parent.strides[d]);
+    }
+  }
+
+  child.assertInvariants();
+  ctx.buffers[op.getResult()] = std::move(child);
+  // Keep the view op alive: its result is used by later ops in this block.
   return success();
 }
 
@@ -117,123 +301,51 @@ LogicalResult BufferLowering::LowerAlloc(BufferAlloc op) {
 // Read
 //===--------------------------------------------------------------------===//
 
-
-static Value materializeI32(const LoweringContext &ctx, const Value value) {
-  if (const Value mapped = ctx.lookup(value))
-    return mapped;
-
-  if (auto cst = value.getDefiningOp<arith::ConstantOp>()) {
-    if (const auto attr = dyn_cast<IntegerAttr>(cst.getValue()))
-      return ctx.cb.i32(attr.getInt());
-  }
-  return value;
-}
-
-// Reads from a calyx seq mem into a calyx register.
-LogicalResult BufferLowering::LowerView(BufferView op) {
-  auto it = ctx.buffers.find(op.getSource());
-  if (it == ctx.buffers.end())
-    return op.emitError("view source must be an on-chip buffer");
-
-  BufferInfo info = it->second;
-  if (info.type == BufferType::REG)
-    return op.emitError("buffer.view does not support reg buffers");
-
-  if (!info.seqBanks.empty())
-    return op.emitError("buffer.view does not support banked sources yet");
-
-  if (!info.viewOffsets.empty())
-    return op.emitError("buffer.view of another view is not supported yet");
-
-  const auto srcTy = dyn_cast<MemRefType>(op.getSource().getType());
-  const auto dstTy = dyn_cast<MemRefType>(op.getResult().getType());
-
-  if (!srcTy || !dstTy || srcTy.getRank() != dstTy.getRank() ||
-      dstTy.getRank() == 0 || dstTy.getRank() > 2)
-    return op.emitError("buffer.view expects matching rank-1/2 memrefs");
-
-  if (!dstTy.hasStaticShape())
-    return op.emitError("buffer.view result must have a static shape");
-
-  if (op.getOffsets().size() != dstTy.getRank())
-    return op.emitError("buffer.view offset count must match rank");
-
-  info.value = op.getResult();
-  info.sizes.clear();
-  // Keep the parent memory's port widths; the view only changes logical shape.
-  for (const int64_t dim : dstTy.getShape())
-    info.sizes.push_back(dim);
-
-  info.viewOffsets.clear();
-  for (const Value offset : op.getOffsets())
-    info.viewOffsets.push_back(materializeI32(ctx, offset));
-
-  ctx.buffers[op.getResult()] = info;
-  // Keep the view op alive: its result is used by later ops in this block.
-  return success();
-}
-
 LogicalResult BufferLowering::LowerRead(BufferRead op) {
   auto it = ctx.buffers.find(op.getBuffer());
   if (it == ctx.buffers.end())
     return op.emitError("trying to read from an unallocated buffer");
 
-  BufferInfo &info = it->second;
-  if (!info.seqBanks.empty())
+  BufferRef &ref = it->second;
+  if (ref.isBanked())
     return op.emitError("banked buffers do not support scalar buffer.read");
-  if (!info.viewOffsets.empty())
-    return op.emitError("buffer.view does not support scalar buffer.read");
 
-  if (info.type == BufferType::REG) {
-    op.getValue().replaceAllUsesWith(info.reg.getOut());
+  PhysicalBuffer &phys = ref.primary();
+  if (phys.isReg()) {
+    op.getValue().replaceAllUsesWith(phys.reg().getOut());
     op.erase();
     return success();
   }
 
-  if (op.getIndices().size() != info.addrSizes.size())
+  if (op.getIndices().size() != ref.sizes.size())
     return op.emitError("wrong number of buffer indices");
-
-  OpBuilder &b = ctx.cb.getBuilder();
-  const Type i32 = b.getI32Type();
 
   llvm::SmallVector<Value> indices;
   for (const Value idx : op.getIndices())
     indices.push_back(materializeI32(ctx, idx));
 
-  llvm::SmallVector<circt::calyx::SliceLibOp> slices;
+  LinearAddr addr = LinearAddr::build(ctx, ref, indices);
 
-  for (auto [idx, addrSize] : llvm::zip(indices, info.addrSizes)) {
-    const auto slice = ctx.cb.createSlice(
-        ctx.fresh("idx"), i32, b.getIntegerType(addrSize));
-    slices.push_back(slice);
-  }
-
-  // We'll read the data into a calyx register
-  auto reg = ctx.cb.createRegister(ctx.fresh("rd"), info.elemWidth);
+  OpBuilder &b = ctx.cb.getBuilder();
+  auto reg = ctx.cb.createRegister(ctx.fresh("rd"), phys.elemWidth);
   const std::string groupName = ctx.fresh("read_buf");
 
   {
     OpBuilder::InsertionGuard guard(b);
     const auto group = ctx.cb.createGroup(groupName);
 
-    for (size_t i = 0; i < slices.size(); ++i) {
-      ctx.cb.assign(slices[i].getIn(), indices[i]);
-      const Value port = info.type == BufferType::SEQ
-                       ? info.seqMem.addrPort(i)
-                       : info.combMem.addrPort(i);
-      ctx.cb.assign(port, slices[i].getOut());
-    }
+    addr.emit(ctx, phys.addrPort());
 
-    if (info.type == BufferType::SEQ) {
-      ctx.cb.assignBit(info.seqMem.contentEn(), true);
-      ctx.cb.assignBit(info.seqMem.writeEn(), false);
-      ctx.cb.assign(info.seqMem.writeData(), ctx.cb.i32(0));
-      ctx.cb.assign(reg.getIn(), info.seqMem.readData());
-      ctx.cb.assign(reg.getWriteEn(), info.seqMem.done());
+    if (phys.isSeq()) {
+      ctx.cb.assignBit(phys.seq().contentEn(), true);
+      ctx.cb.assignBit(phys.writeEn(), false);
+      ctx.cb.assign(phys.writeData(), ctx.cb.i32(0));
+      ctx.cb.assign(reg.getIn(), phys.readData());
+      ctx.cb.assign(reg.getWriteEn(), phys.done());
     } else {
-      ctx.cb.assignBit(info.combMem.writeEn(), false);
-      ctx.cb.assign(info.combMem.writeData(), ctx.cb.i32(0));
-      ctx.cb.assign(reg.getIn(), info.combMem.readData());
+      ctx.cb.assignBit(phys.writeEn(), false);
+      ctx.cb.assign(phys.writeData(), ctx.cb.i32(0));
+      ctx.cb.assign(reg.getIn(), phys.readData());
       ctx.cb.assignBit(reg.getWriteEn(), true);
     }
 
@@ -250,58 +362,40 @@ LogicalResult BufferLowering::LowerRead(BufferRead op) {
 // Write
 //===--------------------------------------------------------------------===//
 
-LogicalResult BufferLowering::emitWrite(BufferInfo &info,
+LogicalResult BufferLowering::emitWrite(BufferRef &ref,
                                         llvm::ArrayRef<Value> indices,
                                         const Value value) {
   OpBuilder &b = ctx.cb.getBuilder();
   const std::string groupName = ctx.fresh("write_buf");
+  PhysicalBuffer &phys = ref.primary();
 
-  if (info.type == BufferType::REG) {
+  if (phys.isReg()) {
     {
       OpBuilder::InsertionGuard guard(b);
       const auto group = ctx.cb.createGroup(groupName);
-      ctx.cb.assign(info.reg.getIn(), value);
-      ctx.cb.assignBit(info.reg.getWriteEn(), true);
-      ctx.cb.groupDone(group, info.reg.getDone());
+      ctx.cb.assign(phys.reg().getIn(), value);
+      ctx.cb.assignBit(phys.reg().getWriteEn(), true);
+      ctx.cb.groupDone(group, phys.reg().getDone());
     }
     ctx.addEnable(groupName);
     return success();
   }
 
-  if (indices.size() != info.addrSizes.size())
+  if (indices.size() != ref.sizes.size())
     return failure();
 
-  // TODO: support other types later ...
-  const Type i32 = b.getI32Type();
-  llvm::SmallVector<circt::calyx::SliceLibOp> slices;
-  for (auto [idx, addrSize] : llvm::zip(indices, info.addrSizes)) {
-    const auto slice = ctx.cb.createSlice(
-        ctx.fresh("idx"), i32, b.getIntegerType(addrSize));
-    slices.push_back(slice);
-  }
+  LinearAddr addr = LinearAddr::build(ctx, ref, indices);
 
   {
     OpBuilder::InsertionGuard guard(b);
     const auto group = ctx.cb.createGroup(groupName);
 
-    for (size_t i = 0; i < slices.size(); ++i) {
-      ctx.cb.assign(slices[i].getIn(), indices[i]);
-      const Value port = info.type == BufferType::SEQ
-                       ? info.seqMem.addrPort(i)
-                       : info.combMem.addrPort(i);
-      ctx.cb.assign(port, slices[i].getOut());
-    }
-
-    if (info.type == BufferType::SEQ) {
-      ctx.cb.assignBit(info.seqMem.contentEn(), true);
-      ctx.cb.assign(info.seqMem.writeData(), value);
-      ctx.cb.assignBit(info.seqMem.writeEn(), true);
-      ctx.cb.groupDone(group, info.seqMem.done());
-    } else {
-      ctx.cb.assign(info.combMem.writeData(), value);
-      ctx.cb.assignBit(info.combMem.writeEn(), true);
-      ctx.cb.groupDone(group, info.combMem.done());
-    }
+    addr.emit(ctx, phys.addrPort());
+    if (phys.isSeq())
+      ctx.cb.assignBit(phys.seq().contentEn(), true);
+    ctx.cb.assign(phys.writeData(), value);
+    ctx.cb.assignBit(phys.writeEn(), true);
+    ctx.cb.groupDone(group, phys.done());
   }
 
   ctx.addEnable(groupName);
@@ -312,16 +406,16 @@ LogicalResult BufferLowering::LowerWrite(BufferWrite op) {
   auto it = ctx.buffers.find(op.getBuffer());
   if (it == ctx.buffers.end())
     return op.emitError("trying to write to a buffer that was not allocated");
-  if (!it->second.seqBanks.empty())
+
+  if (it->second.isBanked())
     return op.emitError("banked buffers do not support scalar buffer.write");
-  if (!it->second.viewOffsets.empty())
-    return op.emitError("buffer.view does not support scalar buffer.write");
 
   llvm::SmallVector<Value> indices;
   for (const Value idx : op.getIndices())
     indices.push_back(materializeI32(ctx, idx));
 
-  if (const Value value = materializeI32(ctx, op.getValue()); failed(emitWrite(it->second, indices, value)))
+  const Value value = materializeI32(ctx, op.getValue());
+  if (failed(emitWrite(it->second, indices, value)))
     return op.emitError("cannot lower buffer write");
 
   op.erase();
@@ -329,19 +423,13 @@ LogicalResult BufferLowering::LowerWrite(BufferWrite op) {
 }
 
 //===--------------------------------------------------------------------===//
-// Zero
-//===--------------------------------------------------------------------===//
-
-
-//===--------------------------------------------------------------------===//
 // MAC array
 //===--------------------------------------------------------------------===//
 
 LogicalResult BufferLowering::LowerStaticBankedGemmTile(
-    GemmTile op, BufferInfo &a, BufferInfo &b, BufferInfo &c, int64_t M,
+    GemmTile op, BufferRef &a, BufferRef &b, BufferRef &c, int64_t M,
     int64_t K, int64_t N) {
-  if (K <= 0 || a.seqBanks.size() != static_cast<size_t>(M) ||
-      b.seqBanks.size() != static_cast<size_t>(N))
+  if (K <= 0 || a.numBanks() != M || b.numBanks() != N)
     return failure();
 
   OpBuilder &builder = ctx.cb.getBuilder();
@@ -372,7 +460,7 @@ LogicalResult BufferLowering::LowerStaticBankedGemmTile(
     std::string name = ctx.fresh("sg_zero");
     {
       OpBuilder::InsertionGuard guard(builder);
-      auto group = ctx.cb.createStaticGroup(name, 1);
+      ctx.cb.createStaticGroup(name, 1);
       for (auto &reg : acc) {
         ctx.cb.assign(reg.getIn(), ctx.cb.i32(0));
         ctx.cb.assignBit(reg.getWriteEn(), true);
@@ -386,7 +474,7 @@ LogicalResult BufferLowering::LowerStaticBankedGemmTile(
     std::string name = ctx.fresh("sg_init_k");
     {
       OpBuilder::InsertionGuard guard(builder);
-      auto group = ctx.cb.createStaticGroup(name, 1);
+      ctx.cb.createStaticGroup(name, 1);
       ctx.cb.assign(k.getIn(), ctx.cb.i32(0));
       ctx.cb.assignBit(k.getWriteEn(), true);
     }
@@ -402,16 +490,18 @@ LogicalResult BufferLowering::LowerStaticBankedGemmTile(
   {
     std::string name = ctx.fresh("sg_read");
     auto aSlice = ctx.cb.createSlice(
-        ctx.fresh("sg_ai"), i32, builder.getIntegerType(a.addrSizes[1]));
+        ctx.fresh("sg_ai"), i32,
+        builder.getIntegerType(a.primary().addrWidth));
     auto bSlice = ctx.cb.createSlice(
-        ctx.fresh("sg_bi"), i32, builder.getIntegerType(b.addrSizes[0]));
+        ctx.fresh("sg_bi"), i32,
+        builder.getIntegerType(b.primary().addrWidth));
     {
       OpBuilder::InsertionGuard guard(builder);
-      auto group = ctx.cb.createStaticGroup(name, 2);
+      ctx.cb.createStaticGroup(name, 2);
       ctx.cb.assign(aSlice.getIn(), k.getOut());
       ctx.cb.assign(bSlice.getIn(), k.getOut());
       for (int64_t m = 0; m < M; ++m) {
-        auto bank = a.seqBanks[m];
+        auto bank = a.banks[m]->seq();
         ctx.cb.assign(bank.addrPort(0), aSlice.getOut());
         ctx.cb.assignBit(bank.contentEn(), true);
         ctx.cb.assignBit(bank.writeEn(), false);
@@ -420,7 +510,7 @@ LogicalResult BufferLowering::LowerStaticBankedGemmTile(
         ctx.cb.assignBit(aTmp[m].getWriteEn(), true);
       }
       for (int64_t n = 0; n < N; ++n) {
-        auto bank = b.seqBanks[n];
+        auto bank = b.banks[n]->seq();
         ctx.cb.assign(bank.addrPort(0), bSlice.getOut());
         ctx.cb.assignBit(bank.contentEn(), true);
         ctx.cb.assignBit(bank.writeEn(), false);
@@ -437,7 +527,7 @@ LogicalResult BufferLowering::LowerStaticBankedGemmTile(
     std::string name = ctx.fresh("sg_mult");
     {
       OpBuilder::InsertionGuard guard(builder);
-      auto group = ctx.cb.createStaticGroup(name, 3);
+      ctx.cb.createStaticGroup(name, 3);
       for (int64_t m = 0; m < M; ++m) {
         for (int64_t n = 0; n < N; ++n) {
           int64_t i = m * N + n;
@@ -454,7 +544,7 @@ LogicalResult BufferLowering::LowerStaticBankedGemmTile(
     std::string name = ctx.fresh("sg_acc");
     {
       OpBuilder::InsertionGuard guard(builder);
-      auto group = ctx.cb.createStaticGroup(name, 1);
+      ctx.cb.createStaticGroup(name, 1);
       for (int64_t m = 0; m < M; ++m) {
         for (int64_t n = 0; n < N; ++n) {
           int64_t i = m * N + n;
@@ -473,7 +563,7 @@ LogicalResult BufferLowering::LowerStaticBankedGemmTile(
     auto add = ctx.cb.createAdd(ctx.fresh("sg_kadd"), i32);
     {
       OpBuilder::InsertionGuard guard(builder);
-      auto group = ctx.cb.createStaticGroup(name, 1);
+      ctx.cb.createStaticGroup(name, 1);
       ctx.cb.assign(add.getLeft(), k.getOut());
       ctx.cb.assign(add.getRight(), ctx.cb.i32(1));
       ctx.cb.assign(k.getIn(), add.getOut());
@@ -486,33 +576,20 @@ LogicalResult BufferLowering::LowerStaticBankedGemmTile(
   ctx.control.pop_back(); // repeat
 
   // Store the C tile.
+  PhysicalBuffer &cPhys = c.primary();
   for (int64_t m = 0; m < M; ++m) {
     for (int64_t n = 0; n < N; ++n) {
       std::string name = ctx.fresh("sg_store");
-      llvm::SmallVector<circt::calyx::SliceLibOp> slices;
-      for (size_t d = 0; d < c.sizes.size(); ++d)
-        slices.push_back(ctx.cb.createSlice(
-            ctx.fresh("sg_st"), i32,
-            builder.getIntegerType(c.addrSizes[d])));
+      LinearAddr addr =
+          LinearAddr::build(ctx, c, {ctx.cb.i32(m), ctx.cb.i32(n)});
       {
         OpBuilder::InsertionGuard guard(builder);
-        auto group = ctx.cb.createStaticGroup(name, 1);
-        ctx.cb.assign(slices[0].getIn(), ctx.cb.i32(m));
-        ctx.cb.assign(slices[1].getIn(), ctx.cb.i32(n));
-        Value addr0 = c.type == BufferType::SEQ ? c.seqMem.addrPort(0)
-                                                : c.combMem.addrPort(0);
-        Value addr1 = c.type == BufferType::SEQ ? c.seqMem.addrPort(1)
-                                                : c.combMem.addrPort(1);
-        ctx.cb.assign(addr0, slices[0].getOut());
-        ctx.cb.assign(addr1, slices[1].getOut());
-        if (c.type == BufferType::SEQ) {
-          ctx.cb.assignBit(c.seqMem.contentEn(), true);
-          ctx.cb.assign(c.seqMem.writeData(), acc[m * N + n].getOut());
-          ctx.cb.assignBit(c.seqMem.writeEn(), true);
-        } else {
-          ctx.cb.assign(c.combMem.writeData(), acc[m * N + n].getOut());
-          ctx.cb.assignBit(c.combMem.writeEn(), true);
-        }
+        ctx.cb.createStaticGroup(name, 1);
+        addr.emit(ctx, cPhys.addrPort());
+        if (cPhys.isSeq())
+          ctx.cb.assignBit(cPhys.seq().contentEn(), true);
+        ctx.cb.assign(cPhys.writeData(), acc[m * N + n].getOut());
+        ctx.cb.assignBit(cPhys.writeEn(), true);
       }
       ctx.addEnable(name);
     }
@@ -528,20 +605,18 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
   auto b_it = ctx.buffers.find(op.getBTile());
   auto c_it = ctx.buffers.find(op.getCTile());
 
-  // Mac op can only be performed on allocated buffers.
   if (a_it == ctx.buffers.end() || b_it == ctx.buffers.end() ||
       c_it == ctx.buffers.end())
     return op.emitError("gemm_tile operands must be on-chip buffers");
 
-  BufferInfo &a = a_it->second;
-  BufferInfo &b = b_it->second;
-  BufferInfo &c = c_it->second;
+  BufferRef &a = a_it->second;
+  BufferRef &b = b_it->second;
+  BufferRef &c = c_it->second;
 
-  if (a.type == BufferType::REG || b.type == BufferType::REG ||
-      c.type == BufferType::REG)
+  if (a.primary().isReg() || b.primary().isReg() || c.primary().isReg())
     return op.emitError("gemm_tile does not support reg buffers yet");
 
-  if (!c.seqBanks.empty())
+  if (c.isBanked())
     return op.emitError("gemm_tile output buffer must not be banked");
 
   if (a.sizes.size() != 2 || b.sizes.size() != 2 || c.sizes.size() != 2)
@@ -551,24 +626,21 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
   int64_t K = a.sizes[1];
   int64_t N = b.sizes[1];
 
-  // Check if matmul is possible or not.
   if (b.sizes[0] != K || c.sizes[0] != M || c.sizes[1] != N ||
       static_cast<int64_t>(op.getK()) != K)
     return op.emitError("gemm_tile tile shape mismatch");
 
-  bool aBanked = !a.seqBanks.empty();
-  bool bBanked = !b.seqBanks.empty();
+  bool aBanked = a.isBanked();
+  bool bBanked = b.isBanked();
   if (aBanked != bBanked)
     return op.emitError("gemm_tile requires both A and B banked, or neither");
   if (aBanked &&
-      (a.bankDim != 0 || b.bankDim != 1 ||
-       static_cast<int64_t>(a.seqBanks.size()) != M ||
-       static_cast<int64_t>(b.seqBanks.size()) != N))
+      (a.bankDim != 0 || b.bankDim != 1 || a.numBanks() != M ||
+       b.numBanks() != N))
     return op.emitError(
         "gemm_tile expects A banked by row and B banked by column");
 
-  if (aBanked && bBanked && op.getZeroInit() && c.seqBanks.empty() &&
-      c.viewOffsets.empty())
+  if (aBanked && bBanked && op.getZeroInit() && !c.isBanked() && !c.isView)
     return LowerStaticBankedGemmTile(op, a, b, c, M, K, N);
 
   OpBuilder &builder = ctx.cb.getBuilder();
@@ -612,47 +684,27 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
   makeRegs(bCur, N, "mac_b_cur");
   makeRegs(bNext, N, "mac_b_next");
 
-  auto readElement = [&](BufferInfo &buf, llvm::ArrayRef<Value> addresses,
+  auto readElement = [&](BufferRef &buf, llvm::ArrayRef<Value> addresses,
                          circt::calyx::RegisterOp dest,
                          llvm::StringRef base) {
-    llvm::SmallVector<circt::calyx::SliceLibOp> slices;
-    llvm::SmallVector<circt::calyx::AddLibOp> viewAdds;
-    bool hasView = !buf.viewOffsets.empty();
-    for (size_t d = 0; d < addresses.size(); ++d) {
-      slices.push_back(ctx.cb.createSlice(
-          ctx.fresh("mac_idx"), i32,
-          builder.getIntegerType(buf.addrSizes[d])));
-      if (hasView)
-        viewAdds.push_back(ctx.cb.createAdd(ctx.fresh("mac_view"), i32));
-    }
+    PhysicalBuffer &phys = buf.primary();
+    LinearAddr addr = LinearAddr::build(ctx, buf, addresses);
 
     std::string groupName = ctx.fresh(base);
     {
       OpBuilder::InsertionGuard guard(builder);
       auto group = ctx.cb.createGroup(groupName);
-      for (size_t d = 0; d < addresses.size(); ++d) {
-        if (hasView) {
-          ctx.cb.assign(viewAdds[d].getLeft(), buf.viewOffsets[d]);
-          ctx.cb.assign(viewAdds[d].getRight(), addresses[d]);
-          ctx.cb.assign(slices[d].getIn(), viewAdds[d].getOut());
-        } else {
-          ctx.cb.assign(slices[d].getIn(), addresses[d]);
-        }
-        Value port = buf.type == BufferType::SEQ
-                         ? buf.seqMem.addrPort(d)
-                         : buf.combMem.addrPort(d);
-        ctx.cb.assign(port, slices[d].getOut());
-      }
-      if (buf.type == BufferType::SEQ) {
-        ctx.cb.assignBit(buf.seqMem.contentEn(), true);
-        ctx.cb.assignBit(buf.seqMem.writeEn(), false);
-        ctx.cb.assign(buf.seqMem.writeData(), ctx.cb.i32(0));
-        ctx.cb.assign(dest.getIn(), buf.seqMem.readData());
-        ctx.cb.assign(dest.getWriteEn(), buf.seqMem.done());
+      addr.emit(ctx, phys.addrPort());
+      if (phys.isSeq()) {
+        ctx.cb.assignBit(phys.seq().contentEn(), true);
+        ctx.cb.assignBit(phys.writeEn(), false);
+        ctx.cb.assign(phys.writeData(), ctx.cb.i32(0));
+        ctx.cb.assign(dest.getIn(), phys.readData());
+        ctx.cb.assign(dest.getWriteEn(), phys.done());
       } else {
-        ctx.cb.assignBit(buf.combMem.writeEn(), false);
-        ctx.cb.assign(buf.combMem.writeData(), ctx.cb.i32(0));
-        ctx.cb.assign(dest.getIn(), buf.combMem.readData());
+        ctx.cb.assignBit(phys.writeEn(), false);
+        ctx.cb.assign(phys.writeData(), ctx.cb.i32(0));
+        ctx.cb.assign(dest.getIn(), phys.readData());
         ctx.cb.assignBit(dest.getWriteEn(), true);
       }
       ctx.cb.groupDone(group, dest.getDone());
@@ -694,13 +746,13 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
   auto readAll = [&](llvm::MutableArrayRef<circt::calyx::RegisterOp> aRegs,
                      llvm::MutableArrayRef<circt::calyx::RegisterOp> bRegs,
                      Value kValue, llvm::StringRef tag) {
-    if (!a.seqBanks.empty() && !b.seqBanks.empty()) {
+    if (a.isBanked() && b.isBanked()) {
       auto aSlice = ctx.cb.createSlice(
           ctx.fresh("mac_bank_a"), i32,
-          builder.getIntegerType(a.addrSizes[1]));
+          builder.getIntegerType(a.primary().addrWidth));
       auto bSlice = ctx.cb.createSlice(
           ctx.fresh("mac_bank_b"), i32,
-          builder.getIntegerType(b.addrSizes[0]));
+          builder.getIntegerType(b.primary().addrWidth));
       std::string groupName = ctx.fresh(tag);
       {
         OpBuilder::InsertionGuard guard(builder);
@@ -708,7 +760,7 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
         ctx.cb.assign(aSlice.getIn(), kValue);
         ctx.cb.assign(bSlice.getIn(), kValue);
         for (int64_t m = 0; m < M; ++m) {
-          auto bank = a.seqBanks[m];
+          auto bank = a.banks[m]->seq();
           ctx.cb.assign(bank.addrPort(0), aSlice.getOut());
           ctx.cb.assignBit(bank.contentEn(), true);
           ctx.cb.assignBit(bank.writeEn(), false);
@@ -717,7 +769,7 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
           ctx.cb.assign(aRegs[m].getWriteEn(), bank.done());
         }
         for (int64_t n = 0; n < N; ++n) {
-          auto bank = b.seqBanks[n];
+          auto bank = b.banks[n]->seq();
           ctx.cb.assign(bank.addrPort(0), bSlice.getOut());
           ctx.cb.assignBit(bank.contentEn(), true);
           ctx.cb.assignBit(bank.writeEn(), false);
@@ -736,11 +788,9 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
     auto seq = ctx.cb.createSeq();
     ctx.control.push_back(seq.getBodyBlock());
     for (int64_t m = 0; m < M; ++m)
-      readElement(a, {ctx.cb.i32(m), kValue}, aRegs[m],
-                  (tag + "_a").str());
+      readElement(a, {ctx.cb.i32(m), kValue}, aRegs[m], (tag + "_a").str());
     for (int64_t n = 0; n < N; ++n)
-      readElement(b, {kValue, ctx.cb.i32(n)}, bRegs[n],
-                  (tag + "_b").str());
+      readElement(b, {kValue, ctx.cb.i32(n)}, bRegs[n], (tag + "_b").str());
     ctx.control.pop_back();
   };
 
@@ -858,50 +908,21 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
   emitAcc("mac_final_acc");
 
   // Store the tile.
+  PhysicalBuffer &cPhys = c.primary();
   for (int64_t m = 0; m < M; ++m) {
     for (int64_t n = 0; n < N; ++n) {
-      llvm::SmallVector<circt::calyx::SliceLibOp> slices;
-      llvm::SmallVector<circt::calyx::AddLibOp> viewAdds;
-      bool hasView = !c.viewOffsets.empty();
-      for (size_t d = 0; d < c.sizes.size(); ++d) {
-        slices.push_back(ctx.cb.createSlice(
-            ctx.fresh("mac_st"), i32,
-            builder.getIntegerType(c.addrSizes[d])));
-        if (hasView)
-          viewAdds.push_back(ctx.cb.createAdd(ctx.fresh("mac_stv"), i32));
-      }
-
+      LinearAddr addr =
+          LinearAddr::build(ctx, c, {ctx.cb.i32(m), ctx.cb.i32(n)});
       std::string storeName = ctx.fresh("mac_store");
       {
         OpBuilder::InsertionGuard guard(builder);
         auto group = ctx.cb.createGroup(storeName);
-        if (hasView) {
-          ctx.cb.assign(viewAdds[0].getLeft(), c.viewOffsets[0]);
-          ctx.cb.assign(viewAdds[0].getRight(), ctx.cb.i32(m));
-          ctx.cb.assign(slices[0].getIn(), viewAdds[0].getOut());
-          ctx.cb.assign(viewAdds[1].getLeft(), c.viewOffsets[1]);
-          ctx.cb.assign(viewAdds[1].getRight(), ctx.cb.i32(n));
-          ctx.cb.assign(slices[1].getIn(), viewAdds[1].getOut());
-        } else {
-          ctx.cb.assign(slices[0].getIn(), ctx.cb.i32(m));
-          ctx.cb.assign(slices[1].getIn(), ctx.cb.i32(n));
-        }
-        Value addr0 = c.type == BufferType::SEQ ? c.seqMem.addrPort(0)
-                                                : c.combMem.addrPort(0);
-        Value addr1 = c.type == BufferType::SEQ ? c.seqMem.addrPort(1)
-                                                : c.combMem.addrPort(1);
-        ctx.cb.assign(addr0, slices[0].getOut());
-        ctx.cb.assign(addr1, slices[1].getOut());
-        if (c.type == BufferType::SEQ) {
-          ctx.cb.assignBit(c.seqMem.contentEn(), true);
-          ctx.cb.assign(c.seqMem.writeData(), acc[m * N + n].getOut());
-          ctx.cb.assignBit(c.seqMem.writeEn(), true);
-          ctx.cb.groupDone(group, c.seqMem.done());
-        } else {
-          ctx.cb.assign(c.combMem.writeData(), acc[m * N + n].getOut());
-          ctx.cb.assignBit(c.combMem.writeEn(), true);
-          ctx.cb.groupDone(group, c.combMem.done());
-        }
+        addr.emit(ctx, cPhys.addrPort());
+        if (cPhys.isSeq())
+          ctx.cb.assignBit(cPhys.seq().contentEn(), true);
+        ctx.cb.assign(cPhys.writeData(), acc[m * N + n].getOut());
+        ctx.cb.assignBit(cPhys.writeEn(), true);
+        ctx.cb.groupDone(group, cPhys.done());
       }
       ctx.addEnable(storeName);
     }
@@ -915,138 +936,22 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
 // Tile load / store
 //===--------------------------------------------------------------------===//
 
-LogicalResult BufferLowering::emitCopyBody(
-    BufferInfo &info, MemRefInfo &ext, llvm::ArrayRef<Value> offsets,
-    bool isLoad, llvm::MutableArrayRef<circt::calyx::RegisterOp> counters) {
-  OpBuilder &b = ctx.cb.getBuilder();
-  Type i32 = b.getI32Type();
-  auto tmp = ctx.cb.createRegister(ctx.fresh(isLoad ? "ld_tmp" : "st_tmp"),
-                                   32);
-
-  llvm::SmallVector<circt::calyx::SliceLibOp> bufSlices;
-  llvm::SmallVector<circt::calyx::AddLibOp> extAdds;
-  llvm::SmallVector<circt::calyx::SliceLibOp> extSlices;
-  for (size_t d = 0; d < info.sizes.size(); ++d) {
-    bufSlices.push_back(ctx.cb.createSlice(
-        ctx.fresh("b_idx"), i32, b.getIntegerType(info.addrSizes[d])));
-    extAdds.push_back(ctx.cb.createAdd(ctx.fresh("e_ad"), i32));
-    extSlices.push_back(ctx.cb.createSlice(
-        ctx.fresh("e_idx"), i32, b.getIntegerType(ext.addrSizes[d])));
-  }
-
-  auto bufferAddr = [&](size_t d) -> Value {
-    return info.type == BufferType::SEQ ? info.seqMem.addrPort(d)
-                                         : info.combMem.addrPort(d);
-  };
-  auto bufferWriteData = [&]() -> Value {
-    return info.type == BufferType::SEQ ? info.seqMem.writeData()
-                                         : info.combMem.writeData();
-  };
-  auto bufferWriteEn = [&]() -> Value {
-    return info.type == BufferType::SEQ ? info.seqMem.writeEn()
-                                         : info.combMem.writeEn();
-  };
-  auto bufferDone = [&]() -> Value {
-    return info.type == BufferType::SEQ ? info.seqMem.done()
-                                         : info.combMem.done();
-  };
-
-  auto assignBufferAddr = [&]() {
-    for (size_t d = 0; d < info.sizes.size(); ++d) {
-      ctx.cb.assign(bufSlices[d].getIn(), counters[d].getOut());
-      ctx.cb.assign(bufferAddr(d), bufSlices[d].getOut());
-    }
-  };
-  auto assignExtAddr = [&]() {
-    for (size_t d = 0; d < info.sizes.size(); ++d) {
-      ctx.cb.assign(extAdds[d].getLeft(), offsets[d]);
-      ctx.cb.assign(extAdds[d].getRight(), counters[d].getOut());
-      ctx.cb.assign(extSlices[d].getIn(), extAdds[d].getOut());
-      ctx.cb.assign(ext.mem.addrPort(d), extSlices[d].getOut());
-    }
-  };
-
-  if (isLoad) {
-    std::string readName = ctx.fresh("ld_read");
-    {
-      OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createGroup(readName);
-      assignExtAddr();
-      ctx.cb.assignBit(ext.mem.contentEn(), true);
-      ctx.cb.assignBit(ext.mem.writeEn(), false);
-      ctx.cb.assign(ext.mem.writeData(), ctx.cb.i32(0));
-      ctx.cb.assign(tmp.getIn(), ext.mem.readData());
-      ctx.cb.assign(tmp.getWriteEn(), ext.mem.done());
-      ctx.cb.groupDone(group, tmp.getDone());
-    }
-    ctx.addEnable(readName);
-
-    std::string writeName = ctx.fresh("ld_write");
-    {
-      OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createGroup(writeName);
-      assignBufferAddr();
-      if (info.type == BufferType::SEQ)
-        ctx.cb.assignBit(info.seqMem.contentEn(), true);
-      ctx.cb.assign(bufferWriteData(), tmp.getOut());
-      ctx.cb.assignBit(bufferWriteEn(), true);
-      ctx.cb.groupDone(group, bufferDone());
-    }
-    ctx.addEnable(writeName);
-    return success();
-  }
-
-  std::string readName = ctx.fresh("st_read");
-  {
-    OpBuilder::InsertionGuard guard(b);
-    auto group = ctx.cb.createGroup(readName);
-    assignBufferAddr();
-    if (info.type == BufferType::SEQ) {
-      ctx.cb.assignBit(info.seqMem.contentEn(), true);
-      ctx.cb.assignBit(info.seqMem.writeEn(), false);
-      ctx.cb.assign(info.seqMem.writeData(), ctx.cb.i32(0));
-      ctx.cb.assign(tmp.getIn(), info.seqMem.readData());
-      ctx.cb.assign(tmp.getWriteEn(), info.seqMem.done());
-    } else {
-      ctx.cb.assignBit(info.combMem.writeEn(), false);
-      ctx.cb.assign(info.combMem.writeData(), ctx.cb.i32(0));
-      ctx.cb.assign(tmp.getIn(), info.combMem.readData());
-      ctx.cb.assignBit(tmp.getWriteEn(), true);
-    }
-    ctx.cb.groupDone(group, tmp.getDone());
-  }
-  ctx.addEnable(readName);
-
-  std::string writeName = ctx.fresh("st_write");
-  {
-    OpBuilder::InsertionGuard guard(b);
-    auto group = ctx.cb.createGroup(writeName);
-    assignExtAddr();
-    ctx.cb.assignBit(ext.mem.contentEn(), true);
-    ctx.cb.assign(ext.mem.writeData(), tmp.getOut());
-    ctx.cb.assignBit(ext.mem.writeEn(), true);
-    ctx.cb.groupDone(group, ext.mem.done());
-  }
-  ctx.addEnable(writeName);
-  return success();
-}
-
 LogicalResult BufferLowering::emitPipelinedStaticCopy(
-    BufferInfo &info, MemRefInfo &ext, llvm::ArrayRef<Value> offsets,
+    BufferRef &ref, MemRefInfo &ext, llvm::ArrayRef<Value> offsets,
     bool isLoad) {
-  if (info.sizes.size() != ext.sizes.size() || info.sizes.empty()  ||
-      info.sizes.size() > 2)
+  if (ref.sizes.size() != ext.sizes.size() || ref.sizes.empty() ||
+      ref.sizes.size() > 2)
     return failure();
 
   OpBuilder &b = ctx.cb.getBuilder();
-
   const Type i32 = b.getI32Type();
-  const bool rank2 = info.sizes.size() == 2;
-  const int64_t rows = rank2 ? info.sizes[0] : 1;
-  const int64_t cols = info.sizes.back();
-
+  const bool rank2 = ref.sizes.size() == 2;
+  const int64_t rows = rank2 ? ref.sizes[0] : 1;
+  const int64_t cols = ref.sizes.back();
   if (rows <= 0 || cols <= 0)
     return failure();
+
+  PhysicalBuffer &phys = ref.primary();
 
   const auto tmp0 = ctx.cb.createRegister(ctx.fresh("pl_tmp0"), 32);
   const auto tmp1 = ctx.cb.createRegister(ctx.fresh("pl_tmp1"), 32);
@@ -1055,94 +960,88 @@ LogicalResult BufferLowering::emitPipelinedStaticCopy(
   auto rd = ctx.cb.createRegister(ctx.fresh("pl_rd"), 32);
   auto wr = ctx.cb.createRegister(ctx.fresh("pl_wr"), 32);
 
-  struct AddrCells {
-    circt::calyx::SliceLibOp buf;
+  struct ExtAddrCells {
     circt::calyx::AddLibOp extAdd;
-    circt::calyx::SliceLibOp ext;
+    circt::calyx::SliceLibOp extSlice;
   };
-  auto makeCells = [&]() {
-    llvm::SmallVector<AddrCells> cells;
-    for (size_t d = 0; d < info.sizes.size(); ++d) {
-      AddrCells c;
-      c.buf = ctx.cb.createSlice(
-          ctx.fresh("pl_bidx"), i32, b.getIntegerType(info.addrSizes[d]));
+  auto makeExtCells = [&]() {
+    llvm::SmallVector<ExtAddrCells> cells;
+    for (size_t d = 0; d < ref.sizes.size(); ++d) {
+      ExtAddrCells c;
       c.extAdd = ctx.cb.createAdd(ctx.fresh("pl_ead"), i32);
-      c.ext = ctx.cb.createSlice(
+      c.extSlice = ctx.cb.createSlice(
           ctx.fresh("pl_eidx"), i32, b.getIntegerType(ext.addrSizes[d]));
       cells.push_back(c);
     }
     return cells;
   };
-  auto readCells = makeCells();
-  auto writeCells = makeCells();
-  auto epiCells = makeCells();
+  auto readExtCells = makeExtCells();
+  auto writeExtCells = makeExtCells();
 
-  auto innerAddress = [&](llvm::MutableArrayRef<AddrCells> cells, Value rowV,
-                          Value innerV, bool buffer) {
-    for (size_t d = 0; d < info.sizes.size(); ++d) {
+  auto assignExtAddress = [&](llvm::MutableArrayRef<ExtAddrCells> cells,
+                              Value rowV, Value innerV) {
+    for (size_t d = 0; d < ref.sizes.size(); ++d) {
       Value idx = (rank2 && d == 0) ? rowV : innerV;
-      if (buffer) {
-        ctx.cb.assign(cells[d].buf.getIn(), idx);
-        Value port = info.type == BufferType::SEQ ? info.seqMem.addrPort(d)
-                                                  : info.combMem.addrPort(d);
-        ctx.cb.assign(port, cells[d].buf.getOut());
-      } else {
-        ctx.cb.assign(cells[d].extAdd.getLeft(), offsets[d]);
-        ctx.cb.assign(cells[d].extAdd.getRight(), idx);
-        ctx.cb.assign(cells[d].ext.getIn(), cells[d].extAdd.getOut());
-        ctx.cb.assign(ext.mem.addrPort(d), cells[d].ext.getOut());
-      }
+      ctx.cb.assign(cells[d].extAdd.getLeft(), offsets[d]);
+      ctx.cb.assign(cells[d].extAdd.getRight(), idx);
+      ctx.cb.assign(cells[d].extSlice.getIn(), cells[d].extAdd.getOut());
+      ctx.cb.assign(ext.mem.addrPort(d), cells[d].extSlice.getOut());
     }
   };
 
-  auto emitRead = [&](Value rowV, Value innerV,
-                      circt::calyx::RegisterOp dst, llvm::StringRef tag) {
+  auto makeBufIndices = [&](Value rowV, Value innerV) {
+    llvm::SmallVector<Value, 2> indices;
+    if (rank2)
+      indices.push_back(rowV);
+    indices.push_back(innerV);
+    return indices;
+  };
+
+  auto emitRead = [&](Value rowV, Value innerV, circt::calyx::RegisterOp dst,
+                      llvm::StringRef tag) {
     std::string name = ctx.fresh(tag);
+    std::optional<LinearAddr> bufAddr;
+    if (!isLoad)
+      bufAddr = LinearAddr::build(ctx, ref, makeBufIndices(rowV, innerV));
     {
       OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createStaticGroup(name, 2);
+      ctx.cb.createStaticGroup(name, 2);
       if (isLoad) {
-        innerAddress(readCells, rowV, innerV, /*buffer=*/false);
+        assignExtAddress(readExtCells, rowV, innerV);
         ctx.cb.assignBit(ext.mem.contentEn(), true);
         ctx.cb.assignBit(ext.mem.writeEn(), false);
         ctx.cb.assign(ext.mem.writeData(), ctx.cb.i32(0));
         ctx.cb.assign(dst.getIn(), ext.mem.readData());
       } else {
-        innerAddress(readCells, rowV, innerV, /*buffer=*/true);
-        if (info.type == BufferType::SEQ) {
-          ctx.cb.assignBit(info.seqMem.contentEn(), true);
-          ctx.cb.assignBit(info.seqMem.writeEn(), false);
-          ctx.cb.assign(info.seqMem.writeData(), ctx.cb.i32(0));
-          ctx.cb.assign(dst.getIn(), info.seqMem.readData());
-        } else {
-          ctx.cb.assignBit(info.combMem.writeEn(), false);
-          ctx.cb.assign(info.combMem.writeData(), ctx.cb.i32(0));
-          ctx.cb.assign(dst.getIn(), info.combMem.readData());
-        }
+        bufAddr->emit(ctx, phys.addrPort());
+        if (phys.isSeq())
+          ctx.cb.assignBit(phys.seq().contentEn(), true);
+        ctx.cb.assignBit(phys.writeEn(), false);
+        ctx.cb.assign(phys.writeData(), ctx.cb.i32(0));
+        ctx.cb.assign(dst.getIn(), phys.readData());
       }
       ctx.cb.assignBit(dst.getWriteEn(), true);
     }
     ctx.addEnable(name);
   };
 
-  auto emitWrite = [&](Value rowV, Value innerV,
-                       circt::calyx::RegisterOp src, llvm::StringRef tag) {
+  auto emitWrite = [&](Value rowV, Value innerV, circt::calyx::RegisterOp src,
+                       llvm::StringRef tag) {
     std::string name = ctx.fresh(tag);
+    std::optional<LinearAddr> bufAddr;
+    if (isLoad)
+      bufAddr = LinearAddr::build(ctx, ref, makeBufIndices(rowV, innerV));
     {
       OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createStaticGroup(name, 1);
+      ctx.cb.createStaticGroup(name, 1);
       if (isLoad) {
-        innerAddress(writeCells, rowV, innerV, /*buffer=*/true);
-        if (info.type == BufferType::SEQ)
-          ctx.cb.assignBit(info.seqMem.contentEn(), true);
-        ctx.cb.assign(info.type == BufferType::SEQ ? info.seqMem.writeData()
-                                                   : info.combMem.writeData(),
-                      src.getOut());
-        ctx.cb.assignBit(info.type == BufferType::SEQ ? info.seqMem.writeEn()
-                                                      : info.combMem.writeEn(),
-                         true);
+        bufAddr->emit(ctx, phys.addrPort());
+        if (phys.isSeq())
+          ctx.cb.assignBit(phys.seq().contentEn(), true);
+        ctx.cb.assign(phys.writeData(), src.getOut());
+        ctx.cb.assignBit(phys.writeEn(), true);
       } else {
-        innerAddress(writeCells, rowV, innerV, /*buffer=*/false);
+        assignExtAddress(writeExtCells, rowV, innerV);
         ctx.cb.assignBit(ext.mem.contentEn(), true);
         ctx.cb.assign(ext.mem.writeData(), src.getOut());
         ctx.cb.assignBit(ext.mem.writeEn(), true);
@@ -1156,7 +1055,7 @@ LogicalResult BufferLowering::emitPipelinedStaticCopy(
     auto add = ctx.cb.createAdd(ctx.fresh("pl_add"), i32);
     {
       OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createStaticGroup(name, 1);
+      ctx.cb.createStaticGroup(name, 1);
       ctx.cb.assign(add.getLeft(), counter.getOut());
       ctx.cb.assign(add.getRight(), ctx.cb.i32(1));
       ctx.cb.assign(counter.getIn(), add.getOut());
@@ -1170,7 +1069,7 @@ LogicalResult BufferLowering::emitPipelinedStaticCopy(
     std::string name = ctx.fresh(tag);
     {
       OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createStaticGroup(name, 1);
+      ctx.cb.createStaticGroup(name, 1);
       ctx.cb.assign(counter.getIn(), ctx.cb.i32(value));
       ctx.cb.assignBit(counter.getWriteEn(), true);
     }
@@ -1252,225 +1151,20 @@ LogicalResult BufferLowering::emitPipelinedStaticCopy(
   return success();
 }
 
-LogicalResult BufferLowering::emitStaticCopy(
-    BufferInfo &info, MemRefInfo &ext, llvm::ArrayRef<Value> offsets,
-    bool isLoad) {
-  if (info.sizes.size() != ext.sizes.size() || info.sizes.size() > 2)
-    return failure();
-
-  OpBuilder &b = ctx.cb.getBuilder();
-
-  const Type i32 = b.getI32Type();
-  auto tmp = ctx.cb.createRegister(ctx.fresh(isLoad ? "sld_tmp" : "sst_tmp"),
-                                   32);
-
-  llvm::SmallVector<circt::calyx::RegisterOp> counters;
-  llvm::SmallVector<circt::calyx::SliceLibOp> bufSlices;
-  llvm::SmallVector<circt::calyx::AddLibOp> extAdds;
-  llvm::SmallVector<circt::calyx::SliceLibOp> extSlices;
-
-  for (size_t d = 0; d < info.sizes.size(); ++d) {
-    counters.push_back(ctx.cb.createRegister(ctx.fresh("sc_idx"), 32));
-    bufSlices.push_back(ctx.cb.createSlice(
-        ctx.fresh("sc_bidx"), i32, b.getIntegerType(info.addrSizes[d])));
-    extAdds.push_back(ctx.cb.createAdd(ctx.fresh("sc_ead"), i32));
-    extSlices.push_back(ctx.cb.createSlice(
-        ctx.fresh("sc_eidx"), i32, b.getIntegerType(ext.addrSizes[d])));
-  }
-
-  auto assignBufAddr = [&]() {
-    for (size_t d = 0; d < info.sizes.size(); ++d) {
-      ctx.cb.assign(bufSlices[d].getIn(), counters[d].getOut());
-      const Value port = info.type == BufferType::SEQ ? info.seqMem.addrPort(d)
-                                                : info.combMem.addrPort(d);
-      ctx.cb.assign(port, bufSlices[d].getOut());
-    }
-  };
-  auto assignExtAddr = [&]() {
-    for (size_t d = 0; d < info.sizes.size(); ++d) {
-      ctx.cb.assign(extAdds[d].getLeft(), offsets[d]);
-      ctx.cb.assign(extAdds[d].getRight(), counters[d].getOut());
-      ctx.cb.assign(extSlices[d].getIn(), extAdds[d].getOut());
-      ctx.cb.assign(ext.mem.addrPort(d), extSlices[d].getOut());
-    }
-  };
-
-  auto emitRead = [&]() {
-    std::string name = ctx.fresh(isLoad ? "sc_read_ext" : "sc_read_buf");
-    uint64_t latency = (isLoad || info.type == BufferType::SEQ) ? 2 : 1;
-    {
-      OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createStaticGroup(name, latency);
-      if (isLoad) {
-        assignExtAddr();
-        ctx.cb.assignBit(ext.mem.contentEn(), true);
-        ctx.cb.assignBit(ext.mem.writeEn(), false);
-        ctx.cb.assign(ext.mem.writeData(), ctx.cb.i32(0));
-        ctx.cb.assign(tmp.getIn(), ext.mem.readData());
-      } else {
-        assignBufAddr();
-        if (info.type == BufferType::SEQ) {
-          ctx.cb.assignBit(info.seqMem.contentEn(), true);
-          ctx.cb.assignBit(info.seqMem.writeEn(), false);
-          ctx.cb.assign(info.seqMem.writeData(), ctx.cb.i32(0));
-          ctx.cb.assign(tmp.getIn(), info.seqMem.readData());
-        } else {
-          ctx.cb.assignBit(info.combMem.writeEn(), false);
-          ctx.cb.assign(info.combMem.writeData(), ctx.cb.i32(0));
-          ctx.cb.assign(tmp.getIn(), info.combMem.readData());
-        }
-      }
-      ctx.cb.assignBit(tmp.getWriteEn(), true);
-    }
-    ctx.addEnable(name);
-  };
-
-  auto emitWrite = [&]() {
-    std::string name = ctx.fresh(isLoad ? "sc_write_buf" : "sc_write_ext");
-    {
-      OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createStaticGroup(name, 1);
-      if (isLoad) {
-        assignBufAddr();
-        if (info.type == BufferType::SEQ)
-          ctx.cb.assignBit(info.seqMem.contentEn(), true);
-        ctx.cb.assign(info.type == BufferType::SEQ ? info.seqMem.writeData()
-                                                   : info.combMem.writeData(),
-                      tmp.getOut());
-        ctx.cb.assignBit(info.type == BufferType::SEQ ? info.seqMem.writeEn()
-                                                      : info.combMem.writeEn(),
-                         true);
-      } else {
-        assignExtAddr();
-        ctx.cb.assignBit(ext.mem.contentEn(), true);
-        ctx.cb.assign(ext.mem.writeData(), tmp.getOut());
-        ctx.cb.assignBit(ext.mem.writeEn(), true);
-      }
-    }
-    ctx.addEnable(name);
-  };
-
-  std::function<LogicalResult(unsigned)> emitLevel =
-      [&](unsigned dim) -> LogicalResult {
-    if (info.sizes[dim] <= 0)
-      return failure();
-
-    OpBuilder::InsertionGuard guard(b);
-    b.setInsertionPointToEnd(ctx.control.back());
-    auto level = ctx.cb.createStaticSeq();
-    ctx.control.push_back(level.getBodyBlock());
-
-    std::string initName = ctx.fresh("sc_init");
-    {
-      OpBuilder::InsertionGuard g(b);
-      auto group = ctx.cb.createStaticGroup(initName, 1);
-      ctx.cb.assign(counters[dim].getIn(), ctx.cb.i32(0));
-      ctx.cb.assignBit(counters[dim].getWriteEn(), true);
-    }
-    ctx.addEnable(initName);
-
-    auto repeat =
-        ctx.cb.createStaticRepeat(static_cast<uint32_t>(info.sizes[dim]));
-    ctx.control.push_back(repeat.getBodyBlock());
-
-    auto body = ctx.cb.createStaticSeq();
-    ctx.control.push_back(body.getBodyBlock());
-
-    if (dim + 1 == info.sizes.size()) {
-      emitRead();
-      emitWrite();
-    } else if (failed(emitLevel(dim + 1))) {
-      return failure();
-    }
-
-    auto add = ctx.cb.createAdd(ctx.fresh("sc_add"), i32);
-    std::string incrName = ctx.fresh("sc_incr");
-    {
-      OpBuilder::InsertionGuard g(b);
-      auto group = ctx.cb.createStaticGroup(incrName, 1);
-      ctx.cb.assign(add.getLeft(), counters[dim].getOut());
-      ctx.cb.assign(add.getRight(), ctx.cb.i32(1));
-      ctx.cb.assign(counters[dim].getIn(), add.getOut());
-      ctx.cb.assignBit(counters[dim].getWriteEn(), true);
-    }
-    ctx.addEnable(incrName);
-
-    ctx.control.pop_back(); // body
-    ctx.control.pop_back(); // repeat
-    ctx.control.pop_back(); // level
-    return success();
-  };
-
-  return emitLevel(0);
-}
-
-LogicalResult BufferLowering::emitCopyLoops(
-    BufferInfo &info, MemRefInfo &ext, llvm::ArrayRef<Value> offsets,
-    bool isLoad, unsigned dim,
-    llvm::MutableArrayRef<circt::calyx::RegisterOp> counters) {
-  if (dim == info.sizes.size())
-    return emitCopyBody(info, ext, offsets, isLoad, counters);
-
-  OpBuilder &b = ctx.cb.getBuilder();
-  Type i32 = b.getI32Type();
-  int64_t count = info.sizes[dim];
-  if (count <= 0)
-    return failure();
-
-  auto counter = ctx.cb.createRegister(ctx.fresh("idx"), 32);
-  counters[dim] = counter;
-
-  std::string initName = ctx.fresh("init_idx");
-  {
-    OpBuilder::InsertionGuard guard(b);
-    auto group = ctx.cb.createGroup(initName);
-    ctx.cb.assign(counter.getIn(), ctx.cb.i32(0));
-    ctx.cb.assignBit(counter.getWriteEn(), true);
-    ctx.cb.groupDone(group, counter.getDone());
-  }
-  ctx.addEnable(initName);
-
-  OpBuilder::InsertionGuard loopGuard(b);
-  b.setInsertionPointToEnd(ctx.control.back());
-  ctx.cb.createRepeat(static_cast<uint32_t>(count));
-  auto loopSeq = ctx.cb.createSeq();
-  ctx.control.push_back(loopSeq.getBodyBlock());
-
-  if (failed(emitCopyLoops(info, ext, offsets, isLoad, dim + 1, counters)))
-    return failure();
-
-  auto add = ctx.cb.createAdd(ctx.fresh("idx_add"), i32);
-  std::string incrName = ctx.fresh("incr_idx");
-  {
-    OpBuilder::InsertionGuard guard(b);
-    auto group = ctx.cb.createGroup(incrName);
-    ctx.cb.assign(add.getLeft(), counter.getOut());
-    ctx.cb.assign(add.getRight(), ctx.cb.i32(1));
-    ctx.cb.assign(counter.getIn(), add.getOut());
-    ctx.cb.assignBit(counter.getWriteEn(), true);
-    ctx.cb.groupDone(group, counter.getDone());
-  }
-  ctx.addEnable(incrName);
-
-  ctx.control.pop_back();
-  return success();
-}
-
 LogicalResult BufferLowering::emitStaticBankedLoad(
-    BufferInfo &info, MemRefInfo &src, llvm::ArrayRef<Value> offsets) {
-  if (info.seqBanks.empty() || info.bankDim < 0 || info.bankDim > 1 ||
+    BufferRef &ref, MemRefInfo &src, llvm::ArrayRef<Value> offsets) {
+  if (!ref.isBanked() || ref.bankDim < 0 || ref.bankDim > 1 ||
       offsets.size() != 2)
     return failure();
 
   OpBuilder &b = ctx.cb.getBuilder();
   Type i32 = b.getI32Type();
-  int64_t depth = info.sizes[1 - info.bankDim];
-  unsigned bankAddrSize = info.addrSizes[1 - info.bankDim];
+  int64_t depth = ref.primary().bufferSize;
+  int64_t bankAddrSize = ref.primary().addrWidth;
   auto tmp0 = ctx.cb.createRegister(ctx.fresh("sbl_t0"), 32);
   auto tmp1 = ctx.cb.createRegister(ctx.fresh("sbl_t1"), 32);
 
-  for (int64_t bankIndex = 0;
-       bankIndex < static_cast<int64_t>(info.seqBanks.size()); ++bankIndex) {
+  for (int64_t bankIndex = 0; bankIndex < ref.numBanks(); ++bankIndex) {
     auto rd = ctx.cb.createRegister(ctx.fresh("sbl_rd"), 32);
     auto wr = ctx.cb.createRegister(ctx.fresh("sbl_wr"), 32);
     auto bankAddr = ctx.cb.createSlice(
@@ -1492,19 +1186,18 @@ LogicalResult BufferLowering::emitStaticBankedLoad(
       std::string name = ctx.fresh(tag);
       {
         OpBuilder::InsertionGuard g(b);
-        auto group = ctx.cb.createStaticGroup(name, 1);
+        ctx.cb.createStaticGroup(name, 1);
         ctx.cb.assign(counter.getIn(), ctx.cb.i32(value));
         ctx.cb.assignBit(counter.getWriteEn(), true);
       }
       ctx.addEnable(name);
     };
-    auto emitInc = [&](circt::calyx::RegisterOp counter,
-                       llvm::StringRef tag) {
+    auto emitInc = [&](circt::calyx::RegisterOp counter, llvm::StringRef tag) {
       std::string name = ctx.fresh(tag);
       auto add = ctx.cb.createAdd(ctx.fresh("sbl_add"), i32);
       {
         OpBuilder::InsertionGuard g(b);
-        auto group = ctx.cb.createStaticGroup(name, 1);
+        ctx.cb.createStaticGroup(name, 1);
         ctx.cb.assign(add.getLeft(), counter.getOut());
         ctx.cb.assign(add.getRight(), ctx.cb.i32(1));
         ctx.cb.assign(counter.getIn(), add.getOut());
@@ -1516,9 +1209,9 @@ LogicalResult BufferLowering::emitStaticBankedLoad(
       std::string name = ctx.fresh("sbl_read");
       {
         OpBuilder::InsertionGuard g(b);
-        auto group = ctx.cb.createStaticGroup(name, 2);
-        Value sel0 = info.bankDim == 0 ? ctx.cb.i32(bankIndex) : inner;
-        Value sel1 = info.bankDim == 1 ? ctx.cb.i32(bankIndex) : inner;
+        ctx.cb.createStaticGroup(name, 2);
+        Value sel0 = ref.bankDim == 0 ? ctx.cb.i32(bankIndex) : inner;
+        Value sel1 = ref.bankDim == 1 ? ctx.cb.i32(bankIndex) : inner;
         ctx.cb.assign(srcAdd0.getLeft(), offsets[0]);
         ctx.cb.assign(srcAdd0.getRight(), sel0);
         ctx.cb.assign(srcSlice0.getIn(), srcAdd0.getOut());
@@ -1537,10 +1230,10 @@ LogicalResult BufferLowering::emitStaticBankedLoad(
     };
     auto emitWrite = [&](Value inner, circt::calyx::RegisterOp srcTmp) {
       std::string name = ctx.fresh("sbl_write");
-      auto &bank = info.seqBanks[bankIndex];
+      auto bank = ref.banks[bankIndex]->seq();
       {
         OpBuilder::InsertionGuard g(b);
-        auto group = ctx.cb.createStaticGroup(name, 1);
+        ctx.cb.createStaticGroup(name, 1);
         ctx.cb.assign(bankAddr.getIn(), inner);
         ctx.cb.assign(bank.addrPort(0), bankAddr.getOut());
         ctx.cb.assignBit(bank.contentEn(), true);
@@ -1549,8 +1242,7 @@ LogicalResult BufferLowering::emitStaticBankedLoad(
       }
       ctx.addEnable(name);
     };
-    auto emitPar = [&](Value rdV, Value wrV,
-                       circt::calyx::RegisterOp rdTmp,
+    auto emitPar = [&](Value rdV, Value wrV, circt::calyx::RegisterOp rdTmp,
                        circt::calyx::RegisterOp wrTmp, bool incr) {
       OpBuilder::InsertionGuard g(b);
       b.setInsertionPointToEnd(ctx.control.back());
@@ -1594,105 +1286,6 @@ LogicalResult BufferLowering::emitStaticBankedLoad(
   return success();
 }
 
-LogicalResult BufferLowering::emitBankedLoad(
-    BufferInfo &info, MemRefInfo &src, llvm::ArrayRef<Value> offsets) {
-  if (info.seqBanks.empty() || info.bankDim < 0 || info.bankDim > 1)
-    return failure();
-  if (offsets.size() != 2)
-    return failure();
-
-  OpBuilder &b = ctx.cb.getBuilder();
-  Type i32 = b.getI32Type();
-  int64_t depth = info.sizes[1 - info.bankDim];
-  unsigned bankAddrSize = info.addrSizes[1 - info.bankDim];
-  auto tmp = ctx.cb.createRegister(ctx.fresh("ld_bank_tmp"), 32);
-
-  for (int64_t bankIndex = 0;
-       bankIndex < static_cast<int64_t>(info.seqBanks.size()); ++bankIndex) {
-    auto counter = ctx.cb.createRegister(ctx.fresh("bank_idx"), 32);
-
-    std::string initName = ctx.fresh("init_bank_idx");
-    {
-      OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createGroup(initName);
-      ctx.cb.assign(counter.getIn(), ctx.cb.i32(0));
-      ctx.cb.assignBit(counter.getWriteEn(), true);
-      ctx.cb.groupDone(group, counter.getDone());
-    }
-    ctx.addEnable(initName);
-
-    OpBuilder::InsertionGuard loopGuard(b);
-    b.setInsertionPointToEnd(ctx.control.back());
-    ctx.cb.createRepeat(static_cast<uint32_t>(depth));
-    auto loopSeq = ctx.cb.createSeq();
-    ctx.control.push_back(loopSeq.getBodyBlock());
-
-    auto bankAddr = ctx.cb.createSlice(
-        ctx.fresh("bank_addr"), i32, b.getIntegerType(bankAddrSize));
-    auto srcAdd0 = ctx.cb.createAdd(ctx.fresh("bank_ad0"), i32);
-    auto srcAdd1 = ctx.cb.createAdd(ctx.fresh("bank_ad1"), i32);
-    auto srcSlice0 = ctx.cb.createSlice(
-        ctx.fresh("bank_i0"), i32, b.getIntegerType(src.addrSizes[0]));
-    auto srcSlice1 = ctx.cb.createSlice(
-        ctx.fresh("bank_i1"), i32, b.getIntegerType(src.addrSizes[1]));
-
-    std::string readName = ctx.fresh("bank_ld_read");
-    {
-      OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createGroup(readName);
-      Value sel0 = info.bankDim == 0 ? ctx.cb.i32(bankIndex)
-                                     : counter.getOut();
-      Value sel1 = info.bankDim == 1 ? ctx.cb.i32(bankIndex)
-                                     : counter.getOut();
-      ctx.cb.assign(srcAdd0.getLeft(), offsets[0]);
-      ctx.cb.assign(srcAdd0.getRight(), sel0);
-      ctx.cb.assign(srcSlice0.getIn(), srcAdd0.getOut());
-      ctx.cb.assign(src.mem.addrPort(0), srcSlice0.getOut());
-      ctx.cb.assign(srcAdd1.getLeft(), offsets[1]);
-      ctx.cb.assign(srcAdd1.getRight(), sel1);
-      ctx.cb.assign(srcSlice1.getIn(), srcAdd1.getOut());
-      ctx.cb.assign(src.mem.addrPort(1), srcSlice1.getOut());
-      ctx.cb.assignBit(src.mem.contentEn(), true);
-      ctx.cb.assignBit(src.mem.writeEn(), false);
-      ctx.cb.assign(src.mem.writeData(), ctx.cb.i32(0));
-      ctx.cb.assign(tmp.getIn(), src.mem.readData());
-      ctx.cb.assign(tmp.getWriteEn(), src.mem.done());
-      ctx.cb.groupDone(group, tmp.getDone());
-    }
-    ctx.addEnable(readName);
-
-    auto &bank = info.seqBanks[bankIndex];
-    std::string writeName = ctx.fresh("bank_ld_write");
-    {
-      OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createGroup(writeName);
-      ctx.cb.assign(bankAddr.getIn(), counter.getOut());
-      ctx.cb.assign(bank.addrPort(0), bankAddr.getOut());
-      ctx.cb.assignBit(bank.contentEn(), true);
-      ctx.cb.assign(bank.writeData(), tmp.getOut());
-      ctx.cb.assignBit(bank.writeEn(), true);
-      ctx.cb.groupDone(group, bank.done());
-    }
-    ctx.addEnable(writeName);
-
-    auto add = ctx.cb.createAdd(ctx.fresh("bank_inc"), i32);
-    std::string incrName = ctx.fresh("incr_bank_idx");
-    {
-      OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createGroup(incrName);
-      ctx.cb.assign(add.getLeft(), counter.getOut());
-      ctx.cb.assign(add.getRight(), ctx.cb.i32(1));
-      ctx.cb.assign(counter.getIn(), add.getOut());
-      ctx.cb.assignBit(counter.getWriteEn(), true);
-      ctx.cb.groupDone(group, counter.getDone());
-    }
-    ctx.addEnable(incrName);
-
-    ctx.control.pop_back();
-  }
-  return success();
-}
-
 LogicalResult BufferLowering::LowerLoad(BufferLoad op) {
   auto buf_it = ctx.buffers.find(op.getBuffer());
   if (buf_it == ctx.buffers.end())
@@ -1702,15 +1295,15 @@ LogicalResult BufferLowering::LowerLoad(BufferLoad op) {
   if (src_it == ctx.memrefs.end())
     return op.emitError("source memref was not lowered to a Calyx memory");
 
-  BufferInfo &info = buf_it->second;
+  BufferRef &ref = buf_it->second;
   MemRefInfo &src = src_it->second;
-  if (info.type == BufferType::REG)
+  if (ref.primary().isReg())
     return op.emitError("buffer.load does not support reg buffers yet");
 
-  if (!info.viewOffsets.empty())
+  if (ref.isView)
     return op.emitError("buffer.view does not support buffer.load yet");
 
-  if (info.sizes.size() != src.sizes.size() ||
+  if (ref.sizes.size() != src.sizes.size() ||
       op.getOffsets().size() != src.sizes.size())
     return op.emitError("load rank/offset mismatch");
 
@@ -1718,14 +1311,14 @@ LogicalResult BufferLowering::LowerLoad(BufferLoad op) {
   for (const Value offset : op.getOffsets())
     offsets.push_back(materializeI32(ctx, offset));
 
-  if (!info.seqBanks.empty()) {
-    if (failed(emitStaticBankedLoad(info, src, offsets)))
+  if (ref.isBanked()) {
+    if (failed(emitStaticBankedLoad(ref, src, offsets)))
       return failure();
     op.erase();
     return success();
   }
 
-  if (failed(emitPipelinedStaticCopy(info, src, offsets, /*isLoad=*/true)))
+  if (failed(emitPipelinedStaticCopy(ref, src, offsets, /*isLoad=*/true)))
     return failure();
   op.erase();
   return success();
@@ -1739,15 +1332,15 @@ LogicalResult BufferLowering::LowerStore(BufferStore op) {
   if (dit == ctx.memrefs.end())
     return op.emitError("destination memref was not lowered to a Calyx memory");
 
-  BufferInfo &info = bit->second;
+  BufferRef &ref = bit->second;
   MemRefInfo &dst = dit->second;
-  if (!info.seqBanks.empty())
+  if (ref.isBanked())
     return op.emitError("banked buffers do not support buffer.store yet");
-  if (!info.viewOffsets.empty())
+  if (ref.isView)
     return op.emitError("buffer.view does not support buffer.store yet");
-  if (info.type == BufferType::REG)
+  if (ref.primary().isReg())
     return op.emitError("buffer.store does not support reg buffers yet");
-  if (info.sizes.size() != dst.sizes.size() ||
+  if (ref.sizes.size() != dst.sizes.size() ||
       op.getOffsets().size() != dst.sizes.size())
     return op.emitError("store rank/offset mismatch");
 
@@ -1755,110 +1348,82 @@ LogicalResult BufferLowering::LowerStore(BufferStore op) {
   for (Value offset : op.getOffsets())
     offsets.push_back(materializeI32(ctx, offset));
 
-  if (failed(emitPipelinedStaticCopy(info, dst, offsets, /*isLoad=*/false)))
+  if (failed(emitPipelinedStaticCopy(ref, dst, offsets, /*isLoad=*/false)))
     return failure();
   op.erase();
   return success();
 }
 
-LogicalResult BufferLowering::emitZeroLoops(
-    BufferInfo &info, unsigned dim,
-    llvm::MutableArrayRef<circt::calyx::RegisterOp> counters) {
-  OpBuilder &b = ctx.cb.getBuilder();
-  Type i32 = b.getI32Type();
-
-  if (dim == info.sizes.size()) {
-    llvm::SmallVector<circt::calyx::SliceLibOp> slices;
-    for (size_t d = 0; d < info.sizes.size(); ++d)
-      slices.push_back(ctx.cb.createSlice(
-          ctx.fresh("zero_idx"), i32,
-          b.getIntegerType(info.addrSizes[d])));
-
-    std::string groupName = ctx.fresh("zero_buf");
-    {
-      OpBuilder::InsertionGuard guard(b);
-      auto group = ctx.cb.createGroup(groupName);
-      for (size_t d = 0; d < info.sizes.size(); ++d) {
-        ctx.cb.assign(slices[d].getIn(), counters[d].getOut());
-        Value port = info.type == BufferType::SEQ
-                         ? info.seqMem.addrPort(d)
-                         : info.combMem.addrPort(d);
-        ctx.cb.assign(port, slices[d].getOut());
-      }
-      if (info.type == BufferType::SEQ)
-        ctx.cb.assignBit(info.seqMem.contentEn(), true);
-      ctx.cb.assign(info.type == BufferType::SEQ ? info.seqMem.writeData()
-                                                 : info.combMem.writeData(),
-                    ctx.cb.i32(0));
-      ctx.cb.assignBit(info.type == BufferType::SEQ ? info.seqMem.writeEn()
-                                                    : info.combMem.writeEn(),
-                       true);
-      ctx.cb.groupDone(group, info.type == BufferType::SEQ ? info.seqMem.done()
-                                                           : info.combMem.done());
-    }
-    ctx.addEnable(groupName);
-    return success();
-  }
-
-  int64_t count = info.sizes[dim];
-  auto counter = ctx.cb.createRegister(ctx.fresh("zero_c"), 32);
-  counters[dim] = counter;
-
-  std::string initName = ctx.fresh("zero_init");
-  {
-    OpBuilder::InsertionGuard guard(b);
-    auto group = ctx.cb.createGroup(initName);
-    ctx.cb.assign(counter.getIn(), ctx.cb.i32(0));
-    ctx.cb.assignBit(counter.getWriteEn(), true);
-    ctx.cb.groupDone(group, counter.getDone());
-  }
-  ctx.addEnable(initName);
-
-  OpBuilder::InsertionGuard loopGuard(b);
-  b.setInsertionPointToEnd(ctx.control.back());
-  ctx.cb.createRepeat(static_cast<uint32_t>(count));
-  auto loopSeq = ctx.cb.createSeq();
-  ctx.control.push_back(loopSeq.getBodyBlock());
-
-  if (failed(emitZeroLoops(info, dim + 1, counters)))
-    return failure();
-
-  auto add = ctx.cb.createAdd(ctx.fresh("zero_add"), i32);
-  std::string incrName = ctx.fresh("zero_incr");
-  {
-    OpBuilder::InsertionGuard guard(b);
-    auto group = ctx.cb.createGroup(incrName);
-    ctx.cb.assign(add.getLeft(), counter.getOut());
-    ctx.cb.assign(add.getRight(), ctx.cb.i32(1));
-    ctx.cb.assign(counter.getIn(), add.getOut());
-    ctx.cb.assignBit(counter.getWriteEn(), true);
-    ctx.cb.groupDone(group, counter.getDone());
-  }
-  ctx.addEnable(incrName);
-  ctx.control.pop_back();
-  return success();
-}
+//===--------------------------------------------------------------------===//
+// Zero
+//===--------------------------------------------------------------------===//
 
 LogicalResult BufferLowering::LowerZero(BufferZero op) {
   auto it = ctx.buffers.find(op.getBuffer());
   if (it == ctx.buffers.end())
     return op.emitError("buffer was not lowered");
-  BufferInfo &info = it->second;
-  if (!info.seqBanks.empty())
-    return op.emitError("banked buffers do not support buffer.zero");
-  if (!info.viewOffsets.empty())
+
+  BufferRef &ref = it->second;
+  if (ref.isView)
     return op.emitError("buffer.view does not support buffer.zero");
 
-  if (info.type == BufferType::REG) {
-    if (failed(emitWrite(info, {}, ctx.cb.i32(0))))
+  PhysicalBuffer &phys = ref.primary();
+  if (phys.isReg()) {
+    if (failed(emitWrite(ref, {}, ctx.cb.i32(0))))
       return failure();
     op.erase();
     return success();
   }
 
-  llvm::SmallVector<circt::calyx::RegisterOp> counters(info.sizes.size());
-  if (failed(emitZeroLoops(info, 0, counters)))
-    return failure();
+  // Flat 1D static zeroing: 1 cycle/element, zeroing all banks in parallel.
+  const int64_t count = phys.bufferSize;
+  OpBuilder &b = ctx.cb.getBuilder();
+  const Type i32 = b.getI32Type();
+
+  auto idx = ctx.cb.createRegister(ctx.fresh("zero_idx"), 32);
+  auto addrSlice = ctx.cb.createSlice(ctx.fresh("zero_addr"), i32,
+                                      b.getIntegerType(phys.addrWidth));
+  auto add = ctx.cb.createAdd(ctx.fresh("zero_add"), i32);
+
+  OpBuilder::InsertionGuard outerGuard(b);
+  b.setInsertionPointToEnd(ctx.control.back());
+  auto seq = ctx.cb.createStaticSeq();
+  ctx.control.push_back(seq.getBodyBlock());
+
+  const std::string initName = ctx.fresh("zero_init");
+  {
+    OpBuilder::InsertionGuard guard(b);
+    ctx.cb.createStaticGroup(initName, 1);
+    ctx.cb.assign(idx.getIn(), ctx.cb.i32(0));
+    ctx.cb.assignBit(idx.getWriteEn(), true);
+  }
+  ctx.addEnable(initName);
+
+  const std::string stepName = ctx.fresh("zero_step");
+  {
+    OpBuilder::InsertionGuard guard(b);
+    ctx.cb.createStaticGroup(stepName, 1);
+    ctx.cb.assign(addrSlice.getIn(), idx.getOut());
+    for (const auto &bank : ref.banks) {
+      ctx.cb.assign(bank->addrPort(), addrSlice.getOut());
+      if (bank->isSeq())
+        ctx.cb.assignBit(bank->seq().contentEn(), true);
+      ctx.cb.assign(bank->writeData(), ctx.cb.i32(0));
+      ctx.cb.assignBit(bank->writeEn(), true);
+    }
+    ctx.cb.assign(add.getLeft(), idx.getOut());
+    ctx.cb.assign(add.getRight(), ctx.cb.i32(1));
+    ctx.cb.assign(idx.getIn(), add.getOut());
+    ctx.cb.assignBit(idx.getWriteEn(), true);
+  }
+
+  b.setInsertionPointToEnd(ctx.control.back());
+  auto repeat = ctx.cb.createStaticRepeat(static_cast<uint32_t>(count));
+  ctx.control.push_back(repeat.getBodyBlock());
+  ctx.addEnable(stepName);
+
+  ctx.control.pop_back(); // repeat
+  ctx.control.pop_back(); // seq
 
   op.erase();
   return success();
