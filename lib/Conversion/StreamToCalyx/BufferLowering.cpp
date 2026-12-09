@@ -56,7 +56,7 @@ struct LinearAddr {
            "index count must match buffer rank");
 
     LinearAddr plan;
-    Type i32 = ctx.cb.getBuilder().getI32Type();
+    const Type i32 = ctx.cb.getBuilder().getI32Type();
 
     int64_t constSum = ref.inBankBase.constant;
     llvm::SmallVector<Value> summands;
@@ -70,7 +70,7 @@ struct LinearAddr {
       }
 
       assert(stride > 0 && "expected non-negative buffer stride");
-      uint64_t s = static_cast<uint64_t>(stride);
+      auto s = static_cast<uint64_t>(stride);
       for (unsigned bit = 0; s != 0; ++bit, s >>= 1) {
         if ((s & 1) == 0)
           continue;
@@ -164,7 +164,7 @@ LogicalResult BufferLowering::LowerAlloc(BufferAlloc op) {
   BufferRef ref;
   ref.sizes.assign(shape.begin(), shape.end());
 
-  const int64_t bankDim = static_cast<int64_t>(op.getBankDim());
+  const auto bankDim = static_cast<int64_t>(op.getBankDim());
   llvm::SmallVector<int64_t> bankShape(shape.begin(), shape.end());
   int64_t numBanks = 1;
 
@@ -936,11 +936,127 @@ LogicalResult BufferLowering::LowerGemmTile(GemmTile op) {
 // Tile load / store
 //===--------------------------------------------------------------------===//
 
+LogicalResult BufferLowering::emitStaticCopyGeneric(
+    BufferRef &ref, MemRefInfo &ext, llvm::ArrayRef<Value> offsets,
+    bool isLoad) {
+  if (ref.isBanked() || ref.sizes.size() != ext.sizes.size() ||
+      ref.sizes.size() < 3)
+    return failure();
+
+  OpBuilder &builder = ctx.cb.getBuilder();
+  const Type i32 = builder.getI32Type();
+  auto tmp = ctx.cb.createRegister(ctx.fresh("gcp_tmp"), 32);
+
+  struct ExtCells {
+    circt::calyx::AddLibOp add;
+    circt::calyx::SliceLibOp slice;
+  };
+  llvm::SmallVector<ExtCells> cells;
+  llvm::SmallVector<circt::calyx::RegisterOp> counters;
+  for (size_t d = 0; d < ref.sizes.size(); ++d) {
+    counters.push_back(ctx.cb.createRegister(ctx.fresh("gcp_idx"), 32));
+    cells.push_back({ctx.cb.createAdd(ctx.fresh("gcp_ead"), i32),
+                     ctx.cb.createSlice(
+                         ctx.fresh("gcp_eidx"), i32,
+                         builder.getIntegerType(ext.addrSizes[d]))});
+  }
+
+  auto emitExtAddr = [&]() {
+    for (size_t d = 0; d < ref.sizes.size(); ++d) {
+      ctx.cb.assign(cells[d].add.getLeft(), offsets[d]);
+      ctx.cb.assign(cells[d].add.getRight(), counters[d].getOut());
+      ctx.cb.assign(cells[d].slice.getIn(), cells[d].add.getOut());
+      ctx.cb.assign(ext.mem.addrPort(d), cells[d].slice.getOut());
+    }
+  };
+
+  auto emitRead = [&]() {
+    const std::string name = ctx.fresh("gcp_read");
+    {
+      OpBuilder::InsertionGuard guard(builder);
+      ctx.cb.createStaticGroup(name, 2);
+      emitExtAddr();
+      ctx.cb.assignBit(ext.mem.contentEn(), true);
+      ctx.cb.assignBit(ext.mem.writeEn(), false);
+      ctx.cb.assign(ext.mem.writeData(), ctx.cb.i32(0));
+      ctx.cb.assign(tmp.getIn(), ext.mem.readData());
+      ctx.cb.assignBit(tmp.getWriteEn(), true);
+    }
+    ctx.addEnable(name);
+  };
+
+  auto emitWrite = [&]() {
+    const std::string name = ctx.fresh("gcp_write");
+    llvm::SmallVector<Value> indices;
+    for (auto &counter : counters)
+      indices.push_back(counter.getOut());
+    LinearAddr addr = LinearAddr::build(ctx, ref, indices);
+    {
+      OpBuilder::InsertionGuard guard(builder);
+      ctx.cb.createStaticGroup(name, 1);
+      addr.emit(ctx, ref.primary().addrPort());
+      if (ref.primary().isSeq())
+        ctx.cb.assignBit(ref.primary().seq().contentEn(), true);
+      ctx.cb.assign(ref.primary().writeData(), tmp.getOut());
+      ctx.cb.assignBit(ref.primary().writeEn(), true);
+    }
+    ctx.addEnable(name);
+  };
+
+  std::function<LogicalResult(unsigned)> emitLevel =
+      [&](unsigned dim) -> LogicalResult {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToEnd(ctx.control.back());
+    auto level = ctx.cb.createStaticSeq();
+    ctx.control.push_back(level.getBodyBlock());
+
+    const std::string initName = ctx.fresh("gcp_init");
+    {
+      OpBuilder::InsertionGuard g(builder);
+      ctx.cb.createStaticGroup(initName, 1);
+      ctx.cb.assign(counters[dim].getIn(), ctx.cb.i32(0));
+      ctx.cb.assignBit(counters[dim].getWriteEn(), true);
+    }
+    ctx.addEnable(initName);
+
+    auto repeat = ctx.cb.createStaticRepeat(
+        static_cast<uint32_t>(ref.sizes[dim]));
+    ctx.control.push_back(repeat.getBodyBlock());
+    auto body = ctx.cb.createStaticSeq();
+    ctx.control.push_back(body.getBodyBlock());
+
+    if (dim + 1 == ref.sizes.size()) {
+      emitRead();
+      emitWrite();
+    } else if (failed(emitLevel(dim + 1))) {
+      return failure();
+    }
+
+    const std::string incrName = ctx.fresh("gcp_incr");
+    auto add = ctx.cb.createAdd(ctx.fresh("gcp_add"), i32);
+    {
+      OpBuilder::InsertionGuard g(builder);
+      ctx.cb.createStaticGroup(incrName, 1);
+      ctx.cb.assign(add.getLeft(), counters[dim].getOut());
+      ctx.cb.assign(add.getRight(), ctx.cb.i32(1));
+      ctx.cb.assign(counters[dim].getIn(), add.getOut());
+      ctx.cb.assignBit(counters[dim].getWriteEn(), true);
+    }
+    ctx.addEnable(incrName);
+
+    ctx.control.pop_back(); // body
+    ctx.control.pop_back(); // repeat
+    ctx.control.pop_back(); // level
+    return success();
+  };
+
+  return emitLevel(0);
+}
+
 LogicalResult BufferLowering::emitPipelinedStaticCopy(
     BufferRef &ref, MemRefInfo &ext, llvm::ArrayRef<Value> offsets,
     bool isLoad) {
-  if (ref.sizes.size() != ext.sizes.size() || ref.sizes.empty() ||
-      ref.sizes.size() > 2)
+  if (ref.sizes.size() != ext.sizes.size() || ref.sizes.empty())
     return failure();
 
   OpBuilder &b = ctx.cb.getBuilder();
@@ -951,7 +1067,7 @@ LogicalResult BufferLowering::emitPipelinedStaticCopy(
   if (rows <= 0 || cols <= 0)
     return failure();
 
-  PhysicalBuffer &phys = ref.primary();
+  const PhysicalBuffer &phys = ref.primary();
 
   const auto tmp0 = ctx.cb.createRegister(ctx.fresh("pl_tmp0"), 32);
   const auto tmp1 = ctx.cb.createRegister(ctx.fresh("pl_tmp1"), 32);
@@ -1318,6 +1434,13 @@ LogicalResult BufferLowering::LowerLoad(BufferLoad op) {
     return success();
   }
 
+  if (ref.sizes.size() > 2) {
+    if (failed(emitStaticCopyGeneric(ref, src, offsets, /*isLoad=*/true)))
+      return failure();
+    op.erase();
+    return success();
+  }
+
   if (failed(emitPipelinedStaticCopy(ref, src, offsets, /*isLoad=*/true)))
     return failure();
   op.erase();
@@ -1347,6 +1470,13 @@ LogicalResult BufferLowering::LowerStore(BufferStore op) {
   llvm::SmallVector<Value> offsets;
   for (Value offset : op.getOffsets())
     offsets.push_back(materializeI32(ctx, offset));
+
+  if (ref.sizes.size() > 2) {
+    if (failed(emitStaticCopyGeneric(ref, dst, offsets, /*isLoad=*/false)))
+      return failure();
+    op.erase();
+    return success();
+  }
 
   if (failed(emitPipelinedStaticCopy(ref, dst, offsets, /*isLoad=*/false)))
     return failure();

@@ -21,13 +21,21 @@ def ConvertGemmToCore : Pass<"convert-gemm-to-core", "mlir::ModuleOp"> {
 }
 
 def ConvertBufferToCalyx : Pass<"convert-buffer-to-calyx", "mlir::ModuleOp"> {
-  let summary = "Convert stream.buffer ops to Calyx dialect";
+  let summary = "Convert stream core ops (buffers, line buffers, control) to Calyx dialect";
   let description = [{
-    Lowers seq/comb/reg bopsuffer allocations, reads, writes, and zeros.
+    Lowers seq/comb/reg buffer allocations, reads, writes, zeros, line buffers,
+    loops, conditionals, and gemm_tile to Calyx.
   }];
+
+  let options = [
+    Option<"lbRegThreshold", "lb-reg-threshold", "int64_t", /*default=*/"64",
+           "Maximum shift-chain elements for register-backed line buffers; "
+           "larger line buffers lower to seq_mem line RAMs">
+  ];
 
   let dependentDialects = [
     "::stream::StreamDialect",
-    "::circt::calyx::CalyxDialect"
+    "::circt::calyx::CalyxDialect",
+    "::mlir::vector::VectorDialect"
   ];
 }

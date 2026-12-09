@@ -15,7 +15,8 @@ func.func @buffers() {
 }
 
 // CHECK: calyx.component @main
-// CHECK: calyx.seq_mem
-// CHECK: calyx.memory
+// CHECK: calyx.seq_mem {{.*}} <[16] x 32> [4]
+// CHECK: calyx.memory {{.*}} <[16] x 32> [4]
 // CHECK: calyx.register
-// CHECK: calyx.repeat 4
+// CHECK: calyx.static_group latency<1> @zero_step
+// CHECK: calyx.static_repeat 16

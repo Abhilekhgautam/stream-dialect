@@ -165,14 +165,19 @@ struct MemRefInfo {
 
 /// Shared state for lowering one function/component.
 struct LoweringContext {
-  explicit LoweringContext(CalyxBuilder &cb) : cb(cb) {}
+  explicit LoweringContext(CalyxBuilder &cb, int64_t lbRegThreshold = 64)
+      : cb(cb), lbRegThreshold(lbRegThreshold) {}
 
   CalyxBuilder &cb;
+  int64_t lbRegThreshold = 64;
   llvm::SmallVector<mlir::Block *> control;
   llvm::DenseMap<mlir::Value, BufferRef> buffers;
   llvm::DenseMap<mlir::Value, MemRefInfo> memrefs;
-  /// Stream SSA values mapped to Calyx values.
+  /// Stream SSA scalar values mapped to Calyx values.
   llvm::DenseMap<mlir::Value, mlir::Value> valueMap;
+  /// Stream SSA vector values (e.g. line buffer windows) mapped to flattened
+  /// row-major Calyx scalar values.
+  llvm::DenseMap<mlir::Value, llvm::SmallVector<mlir::Value>> vectorMap;
   unsigned counter = 0;
 
   std::string fresh(llvm::StringRef base);
@@ -214,6 +219,10 @@ private:
   mlir::LogicalResult
   emitStaticBankedLoad(BufferRef &ref, MemRefInfo &src,
                        llvm::ArrayRef<mlir::Value> offsets);
+
+  mlir::LogicalResult
+  emitStaticCopyGeneric(BufferRef &ref, MemRefInfo &ext,
+                        llvm::ArrayRef<mlir::Value> offsets, bool isLoad);
 
   LoweringContext &ctx;
 };

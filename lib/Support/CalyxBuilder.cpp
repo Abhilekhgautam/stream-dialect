@@ -88,6 +88,35 @@ circt::calyx::MultPipeLibOp CalyxBuilder::createMultPipe(const llvm::StringRef n
       b, loc, name, {i1, i1, i1, ty, ty, ty, i1});
 }
 
+circt::calyx::EqLibOp CalyxBuilder::createEq(const llvm::StringRef name,
+                                             Type ty) {
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(wires.getOperation());
+  return circt::calyx::EqLibOp::create(b, loc, name, {ty, ty, b.getI1Type()});
+}
+
+circt::calyx::GeLibOp CalyxBuilder::createGe(const llvm::StringRef name,
+                                             Type ty) {
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(wires.getOperation());
+  return circt::calyx::GeLibOp::create(b, loc, name, {ty, ty, b.getI1Type()});
+}
+
+circt::calyx::AndLibOp CalyxBuilder::createAnd(const llvm::StringRef name,
+                                               Type ty) {
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(wires.getOperation());
+  return circt::calyx::AndLibOp::create(b, loc, name, {ty, ty, ty});
+}
+
+circt::calyx::MuxLibOp CalyxBuilder::createMux(const llvm::StringRef name,
+                                               Type ty) {
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(wires.getOperation());
+  return circt::calyx::MuxLibOp::create(b, loc, name,
+                                        {b.getI1Type(), ty, ty, ty});
+}
+
 circt::hw::ConstantOp CalyxBuilder::createConstant(llvm::StringRef name,
                                                    const int64_t value, const Type ty) {
   OpBuilder::InsertionGuard guard(b);
@@ -153,6 +182,12 @@ circt::calyx::ParOp CalyxBuilder::createPar() {
   auto par = circt::calyx::ParOp::create(b, loc);
   b.setInsertionPointToEnd(par.getBodyBlock());
   return par;
+}
+
+circt::calyx::IfOp CalyxBuilder::createIf(const Value cond) {
+  auto ifOp = circt::calyx::IfOp::create(b, loc, cond);
+  b.setInsertionPointToEnd(ifOp.getThenBody());
+  return ifOp;
 }
 
 circt::calyx::StaticSeqOp CalyxBuilder::createStaticSeq() {

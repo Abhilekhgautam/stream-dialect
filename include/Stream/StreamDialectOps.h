@@ -13,6 +13,7 @@
 #include "mlir/IR/VectorTypes.h"
 
 #include "Stream/StreamDialect.h"
+#include "Stream/StreamDialectTypes.h"
 
 #define GET_OP_CLASSES
 #include "Stream/StreamDialectOps.h.inc"

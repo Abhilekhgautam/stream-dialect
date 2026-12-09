@@ -76,6 +76,10 @@ public:
                                       mlir::Type outTy);
   circt::calyx::MultPipeLibOp createMultPipe(llvm::StringRef name,
                                             mlir::Type ty);
+  circt::calyx::EqLibOp createEq(llvm::StringRef name, mlir::Type ty);
+  circt::calyx::GeLibOp createGe(llvm::StringRef name, mlir::Type ty);
+  circt::calyx::AndLibOp createAnd(llvm::StringRef name, mlir::Type ty);
+  circt::calyx::MuxLibOp createMux(llvm::StringRef name, mlir::Type ty);
 
   circt::hw::ConstantOp createConstant(llvm::StringRef name, int64_t value,
                                       mlir::Type ty);
@@ -103,6 +107,7 @@ public:
 
   circt::calyx::SeqOp createSeq();
   circt::calyx::ParOp createPar();
+  circt::calyx::IfOp createIf(mlir::Value cond);
   circt::calyx::RepeatOp createRepeat(uint32_t count);
   circt::calyx::StaticSeqOp createStaticSeq();
   circt::calyx::StaticParOp createStaticPar();

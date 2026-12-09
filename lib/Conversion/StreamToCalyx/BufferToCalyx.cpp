@@ -1,12 +1,14 @@
 //===- BufferToCalyx.cpp - Lower stream core ops to Calyx -----------------===//
 
 #include "Conversion/BufferLowering.h"
+#include "Conversion/LineBufferLowering.h"
 #include "Stream/StreamDialectOps.h"
 #include "Stream/StreamPasses.h"
 #include "Support/CalyxBuilder.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -16,11 +18,28 @@ namespace stream {
 #include "Stream/StreamPasses.h.inc"
 
 static mlir::LogicalResult lowerBlock(mlir::Block &block, LoweringContext &ctx,
-                                      BufferLowering &bufferLowering);
+                                      BufferLowering &bufferLowering,
+                                      LineBufferLowering &lbLowering);
+
+static mlir::LogicalResult lowerOp(mlir::Operation &bodyOp,
+                                   LoweringContext &ctx,
+                                   BufferLowering &bufferLowering,
+                                   LineBufferLowering &lbLowering);
+
+static mlir::Value resolveI32(const LoweringContext &ctx, mlir::Value v) {
+  if (mlir::Value mapped = ctx.lookup(v))
+    return mapped;
+  if (auto cst = v.getDefiningOp<mlir::arith::ConstantOp>()) {
+    if (auto attr = mlir::dyn_cast<mlir::IntegerAttr>(cst.getValue()))
+      return ctx.cb.i32(attr.getInt());
+  }
+  return v;
+}
 
 /// Lower `stream.loop` to a Calyx counter + repeat.
 static mlir::LogicalResult lowerLoop(LoopOp loop, LoweringContext &ctx,
-                                     BufferLowering &bufferLowering) {
+                                     BufferLowering &bufferLowering,
+                                     LineBufferLowering &lbLowering) {
   mlir::OpBuilder &b = ctx.cb.getBuilder();
   const int64_t lower = loop.getLower();
   const int64_t upper = loop.getUpper();
@@ -52,12 +71,14 @@ static mlir::LogicalResult lowerLoop(LoopOp loop, LoweringContext &ctx,
   ctx.addEnable(initName);
 
   // Repeat body.
+  mlir::OpBuilder::InsertionGuard repeatGuard(b);
+  b.setInsertionPointToEnd(ctx.control.back());
   ctx.cb.createRepeat(static_cast<uint32_t>(count));
   auto bodySeq = ctx.cb.createSeq();
   ctx.control.push_back(bodySeq.getBodyBlock());
   ctx.valueMap[body.getArgument(0)] = iv.getOut();
 
-  if (mlir::failed(lowerBlock(body, ctx, bufferLowering)))
+  if (mlir::failed(lowerBlock(body, ctx, bufferLowering, lbLowering)))
     return mlir::failure();
 
   // Increment after the body.
@@ -81,12 +102,32 @@ static mlir::LogicalResult lowerLoop(LoopOp loop, LoweringContext &ctx,
   return mlir::success();
 }
 
-static mlir::LogicalResult lowerOp(mlir::Operation &bodyOp,
-                                   LoweringContext &ctx,
-                                   BufferLowering &bufferLowering);
+static mlir::LogicalResult lowerIf(IfOp ifOp, LoweringContext &ctx,
+                                   BufferLowering &bufferLowering,
+                                   LineBufferLowering &lbLowering) {
+  mlir::Value cond = ctx.lookup(ifOp.getCondition());
+  if (!cond)
+    cond = ifOp.getCondition();
+
+  mlir::OpBuilder &b = ctx.cb.getBuilder();
+  mlir::OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPointToEnd(ctx.control.back());
+  ctx.cb.createIf(cond);
+  auto thenSeq = ctx.cb.createSeq();
+  ctx.control.push_back(thenSeq.getBodyBlock());
+
+  if (mlir::failed(lowerBlock(ifOp.getThenRegion().front(), ctx, bufferLowering,
+                              lbLowering)))
+    return mlir::failure();
+
+  ctx.control.pop_back();
+  ifOp.erase();
+  return mlir::success();
+}
 
 static mlir::LogicalResult lowerPar(ParOp par, LoweringContext &ctx,
-                                    BufferLowering &bufferLowering) {
+                                    BufferLowering &bufferLowering,
+                                    LineBufferLowering &lbLowering) {
   mlir::OpBuilder &b = ctx.cb.getBuilder();
   mlir::OpBuilder::InsertionGuard guard(b);
   b.setInsertionPointToEnd(ctx.control.back());
@@ -104,8 +145,9 @@ static mlir::LogicalResult lowerPar(ParOp par, LoweringContext &ctx,
     }
     if (llvm::isa<mlir::arith::ConstantOp>(&bodyOp))
       continue;
-    if (llvm::isa<BufferAlloc, BufferView>(&bodyOp)) {
-      if (mlir::failed(lowerOp(bodyOp, ctx, bufferLowering)))
+    if (llvm::isa<BufferAlloc, BufferView, LineBufferWindow,
+                  mlir::vector::ExtractOp>(&bodyOp)) {
+      if (mlir::failed(lowerOp(bodyOp, ctx, bufferLowering, lbLowering)))
         return mlir::failure();
       continue;
     }
@@ -113,7 +155,7 @@ static mlir::LogicalResult lowerPar(ParOp par, LoweringContext &ctx,
     b.setInsertionPointToEnd(ctx.control.back());
     auto branch = ctx.cb.createSeq();
     ctx.control.push_back(branch.getBodyBlock());
-    if (mlir::failed(lowerOp(bodyOp, ctx, bufferLowering)))
+    if (mlir::failed(lowerOp(bodyOp, ctx, bufferLowering, lbLowering)))
       return mlir::failure();
     ctx.control.pop_back();
   }
@@ -123,17 +165,92 @@ static mlir::LogicalResult lowerPar(ParOp par, LoweringContext &ctx,
   return mlir::success();
 }
 
+static mlir::LogicalResult lowerVectorExtract(mlir::vector::ExtractOp op,
+                                              LoweringContext &ctx) {
+  auto it = ctx.vectorMap.find(op.getSource());
+  if (it == ctx.vectorMap.end())
+    return op.emitError("vector source was not lowered");
+  if (!op.getDynamicPosition().empty())
+    return op.emitError("vector.extract requires static constant indices");
+
+  auto vecTy = op.getSourceVectorType();
+  llvm::ArrayRef<int64_t> pos = op.getStaticPosition();
+  if (static_cast<int64_t>(pos.size()) != vecTy.getRank())
+    return op.emitError("vector.extract must extract a scalar element");
+
+  int64_t flatIdx = 0;
+  for (auto [idx, dim] : llvm::zip(pos, vecTy.getShape()))
+    flatIdx = flatIdx * dim + idx;
+
+  ctx.valueMap[op.getResult()] = it->second[flatIdx];
+  return mlir::success();
+}
+
+static mlir::LogicalResult lowerAddI(mlir::arith::AddIOp op,
+                                     LoweringContext &ctx) {
+  if (!op.getType().isInteger(32))
+    return op.emitError("arith.addi currently supports only i32");
+
+  mlir::Value lhs = resolveI32(ctx, op.getLhs());
+  mlir::Value rhs = resolveI32(ctx, op.getRhs());
+  mlir::Type i32 = ctx.cb.getBuilder().getI32Type();
+
+  auto add = ctx.cb.createAdd(ctx.fresh("addi"), i32);
+  auto reg = ctx.cb.createRegister(ctx.fresh("addi_res"), 32);
+  const std::string groupName = ctx.fresh("addi_grp");
+  {
+    mlir::OpBuilder::InsertionGuard guard(ctx.cb.getBuilder());
+    ctx.cb.createStaticGroup(groupName, 1);
+    ctx.cb.assign(add.getLeft(), lhs);
+    ctx.cb.assign(add.getRight(), rhs);
+    ctx.cb.assign(reg.getIn(), add.getOut());
+    ctx.cb.assignBit(reg.getWriteEn(), true);
+  }
+  ctx.addEnable(groupName);
+  ctx.valueMap[op.getResult()] = reg.getOut();
+  return mlir::success();
+}
+
+static mlir::LogicalResult lowerMulI(mlir::arith::MulIOp op,
+                                     LoweringContext &ctx) {
+  if (!op.getType().isInteger(32))
+    return op.emitError("arith.muli currently supports only i32");
+
+  mlir::Value lhs = resolveI32(ctx, op.getLhs());
+  mlir::Value rhs = resolveI32(ctx, op.getRhs());
+  mlir::Type i32 = ctx.cb.getBuilder().getI32Type();
+
+  auto mul = ctx.cb.createMultPipe(ctx.fresh("muli"), i32);
+  auto reg = ctx.cb.createRegister(ctx.fresh("muli_res"), 32);
+  const std::string groupName = ctx.fresh("muli_grp");
+  {
+    mlir::OpBuilder::InsertionGuard guard(ctx.cb.getBuilder());
+    auto group = ctx.cb.createGroup(groupName);
+    ctx.cb.assign(mul.getLeft(), lhs);
+    ctx.cb.assign(mul.getRight(), rhs);
+    ctx.cb.assignBit(mul.getGo(), true);
+    ctx.cb.assign(reg.getIn(), mul.getOut());
+    ctx.cb.assign(reg.getWriteEn(), mul.getDone());
+    ctx.cb.groupDone(group, reg.getDone());
+  }
+  ctx.addEnable(groupName);
+  ctx.valueMap[op.getResult()] = reg.getOut();
+  return mlir::success();
+}
+
 static mlir::LogicalResult lowerBlock(mlir::Block &block, LoweringContext &ctx,
-                                      BufferLowering &bufferLowering) {
+                                      BufferLowering &bufferLowering,
+                                      LineBufferLowering &lbLowering) {
   for (mlir::Operation &bodyOp : llvm::make_early_inc_range(block))
-    if (mlir::failed(lowerOp(bodyOp, ctx, bufferLowering)))
+    if (mlir::failed(lowerOp(bodyOp, ctx, bufferLowering, lbLowering)))
       return mlir::failure();
   return mlir::success();
 }
 
 static mlir::LogicalResult lowerOp(mlir::Operation &bodyOp,
                                    LoweringContext &ctx,
-                                   BufferLowering &bufferLowering) {
+                                   BufferLowering &bufferLowering,
+                                   LineBufferLowering &lbLowering) {
   if (auto op = llvm::dyn_cast<BufferAlloc>(&bodyOp)) {
     if (mlir::failed(bufferLowering.LowerAlloc(op)))
       return mlir::failure();
@@ -158,11 +275,32 @@ static mlir::LogicalResult lowerOp(mlir::Operation &bodyOp,
   } else if (auto op = llvm::dyn_cast<GemmTile>(&bodyOp)) {
     if (mlir::failed(bufferLowering.LowerGemmTile(op)))
       return mlir::failure();
+  } else if (auto op = llvm::dyn_cast<LineBufferAlloc>(&bodyOp)) {
+    if (mlir::failed(lbLowering.LowerAlloc(op)))
+      return mlir::failure();
+  } else if (auto op = llvm::dyn_cast<LineBufferPush>(&bodyOp)) {
+    if (mlir::failed(lbLowering.LowerPush(op)))
+      return mlir::failure();
+  } else if (auto op = llvm::dyn_cast<LineBufferWindow>(&bodyOp)) {
+    if (mlir::failed(lbLowering.LowerWindow(op)))
+      return mlir::failure();
   } else if (auto op = llvm::dyn_cast<LoopOp>(&bodyOp)) {
-    if (mlir::failed(lowerLoop(op, ctx, bufferLowering)))
+    if (mlir::failed(lowerLoop(op, ctx, bufferLowering, lbLowering)))
+      return mlir::failure();
+  } else if (auto op = llvm::dyn_cast<IfOp>(&bodyOp)) {
+    if (mlir::failed(lowerIf(op, ctx, bufferLowering, lbLowering)))
       return mlir::failure();
   } else if (auto op = llvm::dyn_cast<ParOp>(&bodyOp)) {
-    if (mlir::failed(lowerPar(op, ctx, bufferLowering)))
+    if (mlir::failed(lowerPar(op, ctx, bufferLowering, lbLowering)))
+      return mlir::failure();
+  } else if (auto op = llvm::dyn_cast<mlir::vector::ExtractOp>(&bodyOp)) {
+    if (mlir::failed(lowerVectorExtract(op, ctx)))
+      return mlir::failure();
+  } else if (auto op = llvm::dyn_cast<mlir::arith::AddIOp>(&bodyOp)) {
+    if (mlir::failed(lowerAddI(op, ctx)))
+      return mlir::failure();
+  } else if (auto op = llvm::dyn_cast<mlir::arith::MulIOp>(&bodyOp)) {
+    if (mlir::failed(lowerMulI(op, ctx)))
       return mlir::failure();
   } else if (llvm::isa<YieldOp>(&bodyOp)) {
     bodyOp.erase();
@@ -172,23 +310,26 @@ static mlir::LogicalResult lowerOp(mlir::Operation &bodyOp,
 
 struct ConvertBufferToCalyxPass
     : impl::ConvertBufferToCalyxBase<ConvertBufferToCalyxPass> {
+  using ConvertBufferToCalyxBase::ConvertBufferToCalyxBase;
+
   void runOnOperation() override {
     mlir::ModuleOp module = getOperation();
 
     llvm::SmallVector<mlir::func::FuncOp> funcs;
     module.walk([&](mlir::func::FuncOp func) {
-      bool hasBufferOps = false;
+      bool hasStreamOps = false;
       func.walk([&](mlir::Operation *op) {
         if (llvm::isa<BufferAlloc, BufferRead, BufferWrite, BufferZero,
-                      BufferLoad, BufferStore, GemmTile>(op))
-          hasBufferOps = true;
+                      BufferLoad, BufferStore, GemmTile, LineBufferAlloc,
+                      LineBufferPush, LineBufferWindow, IfOp>(op))
+          hasStreamOps = true;
       });
-      if (hasBufferOps)
+      if (hasStreamOps)
         funcs.push_back(func);
     });
 
     if (funcs.size() != 1) {
-      module.emitError("expected exactly one function with buffer ops");
+      module.emitError("expected exactly one function with stream ops");
       return signalPassFailure();
     }
 
@@ -216,14 +357,14 @@ struct ConvertBufferToCalyxPass
     b.setInsertionPointToEnd(comp.getControlOp().getBodyBlock());
     auto topSeq = cb.createSeq();
 
-    LoweringContext ctx(cb);
+    LoweringContext ctx(cb, lbRegThreshold);
 
     // External function memrefs become Calyx memories.
     for (auto [i, arg] : llvm::enumerate(func.getArguments())) {
       auto memref = llvm::dyn_cast<mlir::MemRefType>(arg.getType());
       if (!memref)
         continue;
-      if (!memref.hasStaticShape() || memref.getRank() > 2) {
+      if (!memref.hasStaticShape() || memref.getRank() == 0) {
         func.emitError("unsupported external memref shape");
         return signalPassFailure();
       }
@@ -243,8 +384,10 @@ struct ConvertBufferToCalyxPass
 
     ctx.control.push_back(topSeq.getBodyBlock());
     BufferLowering bufferLowering(ctx);
+    LineBufferLowering lbLowering(ctx);
 
-    if (mlir::failed(lowerBlock(func.getBody().front(), ctx, bufferLowering))) {
+    if (mlir::failed(lowerBlock(func.getBody().front(), ctx, bufferLowering,
+                                lbLowering))) {
       signalPassFailure();
       return;
     }

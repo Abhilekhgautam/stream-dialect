@@ -64,4 +64,30 @@ void LoopOp::print(OpAsmPrinter &p) {
                           /*elidedAttrs=*/{"lower", "upper", "step"});
 }
 
+LogicalResult LineBufferPush::verify() {
+  const auto lbTy = getLineBuffer().getType();
+  if (getPixel().getType() != lbTy.getElementType())
+    return emitOpError("pixel type ")
+           << getPixel().getType() << " does not match line buffer element type "
+           << lbTy.getElementType();
+  return success();
+}
+
+LogicalResult LineBufferWindow::verify() {
+  const auto lbTy = getLineBuffer().getType();
+  auto vecTy = dyn_cast<VectorType>(getWindow().getType());
+  if (!vecTy || vecTy.isScalable())
+    return emitOpError("window result must be a fixed-size vector");
+
+  SmallVector<int64_t, 3> expected = {lbTy.getKh(), lbTy.getKw(),
+                                      lbTy.getChannels()};
+  if (vecTy.getShape() != ArrayRef<int64_t>(expected) ||
+      vecTy.getElementType() != lbTy.getElementType()) {
+    return emitOpError("expected window type ")
+           << VectorType::get(expected, lbTy.getElementType()) << ", got "
+           << vecTy;
+  }
+  return success();
+}
+
 } // namespace stream

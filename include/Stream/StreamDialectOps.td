@@ -4,6 +4,7 @@ include "mlir/IR/BuiltinTypes.td"
 include "mlir/IR/CommonTypeConstraints.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "StreamDialect.td"
+include "StreamDialectTypes.td"
 
 
 // Base class for all Stream operations
@@ -120,4 +121,56 @@ def Stream_BufferZero : Stream_Op<"buffer.zero",
   let summary = "Zero an on-chip buffer";
   let arguments = (ins AnyMemRef:$buffer);
   let assemblyFormat = "$buffer attr-dict `:` type($buffer)";
+}
+
+def Stream_IfOp : Stream_Op<"if", [SingleBlock, RecursiveMemoryEffects]> {
+  let summary = "Conditional execution for streaming hardware";
+  let description = [{
+    Executes the body if `condition` is true (1). Intended for predicating
+    window consumers on `stream.line_buffer.window`'s `valid` flag.
+  }];
+  let arguments = (ins I1:$condition);
+  let regions = (region SizedRegion<1>:$thenRegion);
+  let assemblyFormat = "$condition $thenRegion attr-dict";
+}
+
+def Stream_LineBufferAlloc : Stream_Op<"line_buffer.alloc",
+    [MemoryEffects<[MemAlloc]>]> {
+  let summary = "Allocate a 2D streaming line buffer";
+  let description = [{
+    Allocates a stateful 2D line buffer with geometry encoded in its
+    `!stream.lb<Kh, Kw, Width, Channels, ElemType>` result type. Hardware
+    backing selection (shift registers vs. line RAMs) is decided by lowering.
+  }];
+  let results = (outs Stream_LineBufferType:$line_buffer);
+  let assemblyFormat = "attr-dict `:` type($line_buffer)";
+}
+
+def Stream_LineBufferPush : Stream_Op<"line_buffer.push",
+    [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Push one scalar element into a line buffer";
+  let description = [{
+    Consumes one element in NHWC raster order and advances the line buffer
+    state. This is the only state-updating operation on a line buffer.
+  }];
+  let arguments = (ins Stream_LineBufferType:$line_buffer, AnyType:$pixel);
+  let assemblyFormat =
+    "$line_buffer `,` $pixel attr-dict `:` type($line_buffer) `,` type($pixel)";
+  let hasVerifier = 1;
+}
+
+def Stream_LineBufferWindow : Stream_Op<"line_buffer.window",
+    [MemoryEffects<[MemRead]>]> {
+  let summary = "Observe the current KxKxC window and valid flag of a line buffer";
+  let description = [{
+    Combinational (0-cycle) read of the current `Kh x Kw x Channels` window and
+    its `valid` bit (`false` during vertical/horizontal warmup or partial
+    channel groups). Marked `MemRead` so MLIR passes do not hoist it across
+    `stream.line_buffer.push`.
+  }];
+  let arguments = (ins Stream_LineBufferType:$line_buffer);
+  let results = (outs AnyVectorOfAnyRank:$window, I1:$valid);
+  let assemblyFormat =
+    "$line_buffer attr-dict `:` type($line_buffer) `->` `(` type($window) `,` type($valid) `)`";
+  let hasVerifier = 1;
 }

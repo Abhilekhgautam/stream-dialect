@@ -2,6 +2,7 @@ add_mlir_library(StreamToCalyx
 
   StreamToCalyx.cpp
   BufferLowering.cpp
+  LineBufferLowering.cpp
   BufferToCalyx.cpp
   GemmToCore.cpp
 
@@ -21,4 +22,5 @@ add_mlir_library(StreamToCalyx
   MLIRTransforms
   MLIRFuncDialect
   MLIRArithDialect
+  MLIRVectorDialect
 )
