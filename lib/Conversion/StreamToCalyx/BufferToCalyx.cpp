@@ -247,6 +247,98 @@ static mlir::LogicalResult lowerBlock(mlir::Block &block, LoweringContext &ctx,
   return mlir::success();
 }
 
+static mlir::LogicalResult lowerDot(DotOp &op, LoweringContext &ctx) {
+  auto lhsIt = ctx.vectorMap.find(op.getLhs());
+  auto rhsIt = ctx.vectorMap.find(op.getRhs());
+
+  if (lhsIt == ctx.vectorMap.end() || rhsIt == ctx.vectorMap.end()) {
+    op.emitError("Unknown vector for the dot operation");
+    return mlir::failure();
+  }
+
+  const auto& lhs = lhsIt->second;
+  const auto& rhs = rhsIt->second;
+
+  if (lhs.size() != rhs.size()) {
+    op.emitError("Dot operation is not allowed for two different sized vectors");
+    return mlir::failure();
+  }
+
+  const mlir::Type i32 = ctx.cb.getBuilder().getI32Type();
+
+
+  // N multipliers in parallel
+  llvm::SmallVector<circt::calyx::MultPipeLibOp> multipliers;
+
+  for (size_t i = 0 ; i < lhs.size() ; ++i) {
+    auto mulOp = ctx.cb.createMultPipe(ctx.fresh("muli"), i32);
+    multipliers.push_back(mulOp);
+  }
+
+  // Store the dot product result in a register
+  auto outReg = ctx.cb.createRegister(ctx.fresh("out_reg"), 32);
+
+  mlir::OpBuilder &b = ctx.cb.getBuilder();
+  mlir::OpBuilder::InsertionGuard outer(b);
+  b.setInsertionPointToEnd(ctx.control.back());
+  auto seq = ctx.cb.createStaticSeq();
+  ctx.control.push_back(seq.getBodyBlock());
+
+  {
+    const std::string groupName = ctx.fresh("dot_mul_grp");
+
+    mlir::OpBuilder::InsertionGuard guard(ctx.cb.getBuilder());
+    auto group = ctx.cb.createStaticGroup(groupName, 3);
+
+    for (size_t i = 0 ; i < lhs.size() ; ++i) {
+      ctx.cb.assignBit(multipliers[i].getGo(), true);
+      ctx.cb.assign(multipliers[i].getLeft(), lhs[i]);
+      ctx.cb.assign(multipliers[i].getRight(), rhs[i]);
+    }
+
+    ctx.addEnable(groupName);
+  }
+
+  llvm::SmallVector<mlir::Value> products;
+
+  for (size_t i = 0 ; i < lhs.size() ; ++i ) {
+    products.push_back(multipliers[i].getOut());
+  }
+
+  // N - 1 adders for N products.
+  llvm::SmallVector<circt::calyx::AddLibOp> adders;
+
+  for (size_t i = 0 ; i < products.size() - 1; ++i ) {
+    auto adder = ctx.cb.createAdd(ctx.fresh("adder"), i32);
+    adders.push_back(adder);
+  }
+
+  {
+    auto acc = products[0];
+
+    const std::string groupName = ctx.fresh("dot_muli_add_grp");
+
+    mlir::OpBuilder::InsertionGuard guard(ctx.cb.getBuilder());
+    auto group = ctx.cb.createStaticGroup(groupName, 1);
+
+    for (size_t i = 1 ; i < products.size() ; ++i ) {
+      ctx.cb.assign(adders[i - 1].getLeft(), acc);
+      ctx.cb.assign(adders[i - 1].getRight(), products[i]);
+      acc = adders[i - 1].getOut();
+    }
+
+    ctx.cb.assign(outReg.getIn(), acc);
+    ctx.cb.assignBit(outReg.getWriteEn(), true);
+
+    ctx.addEnable(groupName);
+  }
+
+  ctx.control.pop_back();
+
+  ctx.valueMap[op.getResult()] = outReg.getOut();
+  return mlir::success();
+}
+
 static mlir::LogicalResult lowerOp(mlir::Operation &bodyOp,
                                    LoweringContext &ctx,
                                    BufferLowering &bufferLowering,
@@ -302,7 +394,27 @@ static mlir::LogicalResult lowerOp(mlir::Operation &bodyOp,
   } else if (auto op = llvm::dyn_cast<mlir::arith::MulIOp>(&bodyOp)) {
     if (mlir::failed(lowerMulI(op, ctx)))
       return mlir::failure();
-  } else if (llvm::isa<YieldOp>(&bodyOp)) {
+  } else if (auto op = llvm::dyn_cast<DotOp>(&bodyOp)) {
+    if (mlir::failed(lowerDot(op, ctx)))
+      return mlir::failure();
+  } else if (auto op = llvm::dyn_cast<mlir::arith::ConstantOp>(&bodyOp)) {
+    if (auto dense = llvm::dyn_cast<mlir::DenseIntElementsAttr>(op.getValue())) {
+      if (auto vecTy = llvm::dyn_cast<mlir::VectorType>(op.getType())) {
+        if (!vecTy.getElementType().isInteger(32)) {
+          op.emitError("Only 32 bit elements are supported.");
+        }
+        llvm::SmallVector<mlir::Value> elems;
+        elems.reserve(dense.size());
+
+        for (const auto elt: dense.getValues<llvm::APInt>()) {
+          elems.push_back(ctx.cb.i32(elt.getSExtValue()));
+        }
+
+        ctx.vectorMap[op.getResult()] = std::move(elems);
+      }
+    }
+  }
+  else if (llvm::isa<YieldOp>(&bodyOp)) {
     bodyOp.erase();
   }
   return mlir::success();
@@ -321,7 +433,7 @@ struct ConvertBufferToCalyxPass
       func.walk([&](mlir::Operation *op) {
         if (llvm::isa<BufferAlloc, BufferRead, BufferWrite, BufferZero,
                       BufferLoad, BufferStore, GemmTile, LineBufferAlloc,
-                      LineBufferPush, LineBufferWindow, IfOp>(op))
+                      LineBufferPush, LineBufferWindow, IfOp, DotOp>(op))
           hasStreamOps = true;
       });
       if (hasStreamOps)

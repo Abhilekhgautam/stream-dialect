@@ -45,6 +45,14 @@ def Stream_YieldOp : Stream_Op<"yield", [Terminator, Pure]> {
   let assemblyFormat = "attr-dict";
 }
 
+def Stream_DotOp : Stream_Op<"dot", [Pure, AllTypesMatch<["lhs", "rhs"]>]> {
+  let summary = "Calculates the dot product";
+  let arguments = (ins AnyVectorOfAnyRank:$lhs, AnyVectorOfAnyRank:$rhs);
+
+  let results = (outs I32:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs) `,` type($result)";
+}
+
 def Stream_GemmTile : Stream_Op<"gemm_tile",
     [MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "K-reduction tile GEMM macro";
