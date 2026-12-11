@@ -88,6 +88,19 @@ circt::calyx::MultPipeLibOp CalyxBuilder::createMultPipe(const llvm::StringRef n
       b, loc, name, {i1, i1, i1, ty, ty, ty, i1});
 }
 
+circt::calyx::NeqLibOp CalyxBuilder::createNeq(const llvm::StringRef name,
+                                               Type ty) {
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(wires.getOperation());
+  return circt::calyx::NeqLibOp::create(b, loc, name, {ty, ty, b.getI1Type()});
+}
+
+circt::calyx::NotLibOp CalyxBuilder::createNot(llvm::StringRef name, mlir::Type ty) {
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(wires.getOperation());
+  return circt::calyx::NotLibOp::create(b, loc, name, {ty, ty, b.getI1Type()});
+}
+
 circt::calyx::EqLibOp CalyxBuilder::createEq(const llvm::StringRef name,
                                              Type ty) {
   OpBuilder::InsertionGuard guard(b);
@@ -155,6 +168,16 @@ void CalyxBuilder::assign(const Value dst, const Value src) {
   circt::calyx::AssignOp::create(b, loc, dst, src);
 }
 
+circt::calyx::CombGroupOp CalyxBuilder::createCombGroup(llvm::StringRef name) {
+  b.setInsertionPointToEnd(wires.getBodyBlock());
+  auto group = circt::calyx::CombGroupOp::create(b, loc, name);
+  if (group->getRegion(0).empty()) {
+    group->getRegion(0).emplaceBlock();
+  }
+  b.setInsertionPointToEnd(&group->getRegion(0).front());
+  return group;
+}
+
 circt::calyx::GroupOp CalyxBuilder::createGroup(llvm::StringRef name) {
   b.setInsertionPointToEnd(wires.getBodyBlock());
   auto group = circt::calyx::GroupOp::create(b, loc, name);
@@ -171,6 +194,12 @@ void CalyxBuilder::groupDone(circt::calyx::GroupOp group, Value done) {
 //===--------------------------------------------------------------------===//
 // Control
 //===--------------------------------------------------------------------===//
+
+circt::calyx::WhileOp CalyxBuilder::createWhile(const Value cond) {
+  auto whileOp = circt::calyx::WhileOp::create(b, loc, cond);
+  b.setInsertionPointToEnd(whileOp.getBodyBlock());
+  return whileOp;
+}
 
 circt::calyx::SeqOp CalyxBuilder::createSeq() {
   auto seq = circt::calyx::SeqOp::create(b, loc);

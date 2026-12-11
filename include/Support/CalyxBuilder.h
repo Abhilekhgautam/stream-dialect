@@ -76,9 +76,11 @@ public:
                                       mlir::Type outTy);
   circt::calyx::MultPipeLibOp createMultPipe(llvm::StringRef name,
                                             mlir::Type ty);
+  circt::calyx::NeqLibOp createNeq(llvm::StringRef name, mlir::Type ty);
   circt::calyx::EqLibOp createEq(llvm::StringRef name, mlir::Type ty);
   circt::calyx::GeLibOp createGe(llvm::StringRef name, mlir::Type ty);
   circt::calyx::AndLibOp createAnd(llvm::StringRef name, mlir::Type ty);
+  circt::calyx::NotLibOp createNot(llvm::StringRef name, mlir::Type ty);
   circt::calyx::MuxLibOp createMux(llvm::StringRef name, mlir::Type ty);
 
   circt::hw::ConstantOp createConstant(llvm::StringRef name, int64_t value,
@@ -99,12 +101,14 @@ public:
   }
 
   circt::calyx::GroupOp createGroup(llvm::StringRef name);
+  circt::calyx::CombGroupOp createCombGroup(llvm::StringRef name);
   void groupDone(circt::calyx::GroupOp group, mlir::Value done);
 
   //===--------------------------------------------------------------------===//
   // Control
   //===--------------------------------------------------------------------===//
 
+  circt::calyx::WhileOp createWhile(mlir::Value cond);
   circt::calyx::SeqOp createSeq();
   circt::calyx::ParOp createPar();
   circt::calyx::IfOp createIf(mlir::Value cond);
